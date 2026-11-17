@@ -18,6 +18,8 @@ import {
   FileText,
   Eye,
   Check,
+  Grid,
+  Download,
 } from 'lucide-react';
 import {
   createSampleHandwritingImage,
@@ -27,12 +29,14 @@ import {
   IsolatorOptions,
   traceCropToGlyphStrokes,
 } from '../utils/imageIsolator';
+import { downloadPopulatedTemplate } from '../utils/templateScanner';
 import { GlyphStroke } from '../types/font';
 import { strokesToSvgPath } from '../utils/fontEngine';
 
 interface PhotoCharacterIsolatorProps {
   onApplyGlyphs: (glyphs: Record<string, GlyphStroke[]>) => void;
   onApplySingleGlyph?: (char: string, strokes: GlyphStroke[]) => void;
+  onPlaceOnTemplateGrid?: (glyphs: Record<string, GlyphStroke[]>) => void;
   currentChar?: string;
 }
 
@@ -46,6 +50,7 @@ const SEQUENCE_PRESETS = [
 export const PhotoCharacterIsolator: React.FC<PhotoCharacterIsolatorProps> = ({
   onApplyGlyphs,
   onApplySingleGlyph,
+  onPlaceOnTemplateGrid,
   currentChar = 'A',
 }) => {
   const [imageSrc, setImageSrc] = useState<string | null>(null);
@@ -57,6 +62,7 @@ export const PhotoCharacterIsolator: React.FC<PhotoCharacterIsolatorProps> = ({
   const [customSequence, setCustomSequence] = useState<string>('ABCDEFGHIJKLMNOPQRSTUVWXYZ');
   const [zoom, setZoom] = useState<number>(1);
   const [appliedCount, setAppliedCount] = useState<number | null>(null);
+  const [templateNotice, setTemplateNotice] = useState<string | null>(null);
 
   // Manual Crop state
   const [isCropping, setIsCropping] = useState<boolean>(false);
@@ -202,20 +208,64 @@ export const PhotoCharacterIsolator: React.FC<PhotoCharacterIsolatorProps> = ({
     }
   };
 
-  // Apply all assigned characters to font
-  const handleApplyAllToFont = () => {
-    const toApply: Record<string, GlyphStroke[]> = {};
+  // Build map of extracted assigned character strokes
+  const getExtractedStrokesMap = (): Record<string, GlyphStroke[]> => {
+    const map: Record<string, GlyphStroke[]> = {};
     for (const box of boxes) {
       if (box.assignedChar && box.strokes && box.strokes.length > 0) {
-        toApply[box.assignedChar] = box.strokes;
+        map[box.assignedChar] = box.strokes;
       }
     }
+    return map;
+  };
+
+  // Apply all assigned characters to font
+  const handleApplyAllToFont = () => {
+    const toApply = getExtractedStrokesMap();
     const count = Object.keys(toApply).length;
     if (count > 0) {
       onApplyGlyphs(toApply);
       setAppliedCount(count);
       setTimeout(() => setAppliedCount(null), 3000);
     }
+  };
+
+  // Place all extracted characters onto the 8x8 Template Sheet
+  const handlePutAllOnTemplate = () => {
+    const extracted = getExtractedStrokesMap();
+    const count = Object.keys(extracted).length;
+    if (count === 0) return;
+    if (onPlaceOnTemplateGrid) {
+      onPlaceOnTemplateGrid(extracted);
+    } else {
+      downloadPopulatedTemplate(extracted, {
+        title: 'Extracted Photo Characters — 8×8 Template Sheet',
+        renderMode: 'solid',
+      });
+      setTemplateNotice(`Exported ${count} extracted character(s) onto A4 Template Sheet!`);
+      setTimeout(() => setTemplateNotice(null), 3000);
+    }
+  };
+
+  // Download extracted characters directly on a printable A4 template PNG
+  const handleDownloadExtractedTemplatePng = (mode: 'solid' | 'ghost-trace') => {
+    const extracted = getExtractedStrokesMap();
+    const count = Object.keys(extracted).length;
+    if (count === 0) return;
+    downloadPopulatedTemplate(
+      extracted,
+      {
+        title: 'ScriptCraft Extracted Character Template Sheet',
+        renderMode: mode,
+      },
+      `ScriptCraft_Extracted_Template_${mode === 'ghost-trace' ? 'Trace' : 'Ink'}.png`
+    );
+    setTemplateNotice(
+      `Downloaded A4 Template with ${count} extracted character(s) (${
+        mode === 'ghost-trace' ? 'Tracing Guide' : 'Solid Ink'
+      })!`
+    );
+    setTimeout(() => setTemplateNotice(null), 3000);
   };
 
   // Apply selected single character to font
@@ -639,28 +689,74 @@ export const PhotoCharacterIsolator: React.FC<PhotoCharacterIsolatorProps> = ({
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col shadow-sm">
           {/* Header with Auto-Sequence Selector */}
           <div className="p-4 border-b border-slate-200 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <h3 className="text-sm font-bold text-slate-900 font-['Plus_Jakarta_Sans']">
                 Isolated Characters ({boxes.length})
               </h3>
 
               {boxes.length > 0 && (
-                <button
-                  onClick={handleApplyAllToFont}
-                  disabled={assignedCount === 0}
-                  className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white rounded-lg text-xs font-semibold shadow-xs transition-all"
-                  title="Apply all mapped characters directly to your font"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Apply All {assignedCount} to Font</span>
-                </button>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    onClick={handlePutAllOnTemplate}
+                    disabled={assignedCount === 0}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white rounded-lg text-xs font-semibold shadow-xs transition-all"
+                    title="Extract isolated characters and place them directly onto the 8×8 Template Sheet"
+                  >
+                    <Grid className="w-3.5 h-3.5" />
+                    <span>Put on Template ({assignedCount})</span>
+                  </button>
+
+                  <button
+                    onClick={handleApplyAllToFont}
+                    disabled={assignedCount === 0}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white rounded-lg text-xs font-semibold shadow-xs transition-all"
+                    title="Apply all mapped characters directly to your font"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Apply to Font</span>
+                  </button>
+                </div>
               )}
             </div>
+
+            {/* Quick Template Sheet Export Bar */}
+            {boxes.length > 0 && assignedCount > 0 && (
+              <div className="p-2.5 bg-indigo-50/70 border border-indigo-200/80 rounded-lg flex items-center justify-between gap-2 flex-wrap text-xs">
+                <span className="text-[11px] font-medium text-indigo-950">
+                  Export extracted chars on A4 Template:
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => handleDownloadExtractedTemplatePng('solid')}
+                    className="flex items-center gap-1 px-2 py-1 bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 rounded text-[11px] font-semibold transition-colors"
+                    title="Download A4 8×8 Template Sheet with extracted characters in solid ink"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>Solid Ink PNG</span>
+                  </button>
+                  <button
+                    onClick={() => handleDownloadExtractedTemplatePng('ghost-trace')}
+                    className="flex items-center gap-1 px-2 py-1 bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 rounded text-[11px] font-semibold transition-colors"
+                    title="Download A4 8×8 Template Sheet with extracted characters as faint tracing ghosts"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>Tracing Guide PNG</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             {appliedCount !== null && (
               <div className="p-2 bg-emerald-50 border border-emerald-200 rounded-md text-emerald-800 text-xs font-medium flex items-center gap-2">
                 <Check className="w-4 h-4 text-emerald-600 shrink-0" />
                 <span>Successfully added {appliedCount} character glyph(s) to your font!</span>
+              </div>
+            )}
+
+            {templateNotice && (
+              <div className="p-2 bg-indigo-50 border border-indigo-200 rounded-md text-indigo-900 text-xs font-medium flex items-center gap-2">
+                <Check className="w-4 h-4 text-indigo-600 shrink-0" />
+                <span>{templateNotice}</span>
               </div>
             )}
 
@@ -705,6 +801,24 @@ export const PhotoCharacterIsolator: React.FC<PhotoCharacterIsolatorProps> = ({
                 </div>
 
                 <div className="flex items-center gap-1.5">
+                  {onPlaceOnTemplateGrid && (
+                    <button
+                      onClick={() => {
+                        if (selectedBox.assignedChar && selectedBox.strokes && selectedBox.strokes.length > 0) {
+                          onPlaceOnTemplateGrid({
+                            [selectedBox.assignedChar]: selectedBox.strokes,
+                          });
+                        }
+                      }}
+                      disabled={!selectedBox.assignedChar}
+                      className="flex items-center gap-1 px-2 py-1 text-xs bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white rounded font-medium shadow-xs"
+                      title="Put this extracted character onto the 8×8 Template Sheet"
+                    >
+                      <Grid className="w-3 h-3" />
+                      <span>To Template</span>
+                    </button>
+                  )}
+
                   <button
                     onClick={() => handleApplySelected(selectedBox)}
                     disabled={!selectedBox.assignedChar}

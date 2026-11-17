@@ -86,6 +86,10 @@ import {
   eraseStrokeSegments,
   eraseStrokeSegmentsAlongPath,
   eraseWholeStrokesAtPoint,
+  eraseWholeStrokesAlongPath,
+  removeStrayFragments,
+  getEraserIntersectedStrokes,
+  drawEraserCanvasOverlay,
 } from '../utils/strokeEraser';
 import {
   renderPressureHeatmapLayer,
@@ -280,6 +284,8 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
   const [drawingMode, setDrawingMode] = useState<'pen' | 'eraser'>('pen');
   const [eraserSubMode, setEraserSubMode] = useState<'segment' | 'whole'>('segment');
   const [eraserRadius, setEraserRadius] = useState<number>(24);
+  const [taperCutEnds, setTaperCutEnds] = useState<boolean>(true);
+  const [showEraserPanel, setShowEraserPanel] = useState<boolean>(false);
   const [eraserCursor, setEraserCursor] = useState<{ x: number; y: number; visible: boolean } | null>(null);
   const prevEraserPosRef = useRef<{ x: number; y: number } | null>(null);
   const hasPushedUndoForCurrentEraserDrag = useRef<boolean>(false);
@@ -609,23 +615,46 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
   // Individual character rotation / tilt state (degrees)
   const [charRotation, setCharRotation] = useState<number>(0);
 
-  // Sync rotation state whenever character, variant, or stored rotation changes
+  // Real-time character slant (horizontal shear around baseline) state (degrees)
+  const [charSlant, setCharSlant] = useState<number>(0);
+  const [showSlantPanel, setShowSlantPanel] = useState<boolean>(false);
+
+  // Sync rotation and slant states whenever character, variant, or stored values change
   useEffect(() => {
     const rot = isEditingVariant
       ? (activeVariant?.rotation ?? 0)
       : (currentGlyph?.rotation ?? 0);
     setCharRotation(rot);
-  }, [currentChar, activeVariantId, isEditingVariant, activeVariant?.rotation, currentGlyph?.rotation]);
+
+    const slt = isEditingVariant
+      ? (activeVariant?.slant ?? 0)
+      : (currentGlyph?.slant ?? 0);
+    setCharSlant(slt);
+  }, [
+    currentChar,
+    activeVariantId,
+    isEditingVariant,
+    activeVariant?.rotation,
+    activeVariant?.slant,
+    currentGlyph?.rotation,
+    currentGlyph?.slant,
+  ]);
 
   // Toggle for showing live bounding box & metric alignment crosshair
   const [showBoundingBox, setShowBoundingBox] = useState<boolean>(false);
   const [centeringVerticalMode, setCenteringVerticalMode] =
     useState<CenteringVerticalMode>('ascender-descender');
 
+  // Effective strokes after applying live horizontal slant skew preview
+  const effectiveStrokes = useMemo(() => {
+    if (charSlant === 0 || currentStrokes.length === 0) return currentStrokes;
+    return skewGlyphStrokes(currentStrokes, charSlant, guideConfig.baseline);
+  }, [currentStrokes, charSlant, guideConfig.baseline]);
+
   // Compute character bounding box across all points
   const currentBBox = useMemo(() => {
-    return getStrokesBoundingBox(currentStrokes);
-  }, [currentStrokes]);
+    return getStrokesBoundingBox(effectiveStrokes);
+  }, [effectiveStrokes]);
 
   // Compute live stroke pressure statistics and pixel thicknesses for the Pressure Map
   const pressureStats = useMemo(() => {
@@ -653,8 +682,8 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
 
   // Compute live proportion comparison against standard Latin archetype template
   const tracingProportionComparison = useMemo(() => {
-    return compareDrawnGlyphWithStandard(currentChar, currentStrokes, tracingGuide, penSettings.baseWidth);
-  }, [currentChar, currentStrokes, tracingGuide, penSettings.baseWidth]);
+    return compareDrawnGlyphWithStandard(currentChar, effectiveStrokes, tracingGuide, penSettings.baseWidth);
+  }, [currentChar, effectiveStrokes, tracingGuide, penSettings.baseWidth]);
 
   // Compute font-wide cross-character line-weight and stroke pressure balance
   const crossCharWeightMetrics = useMemo(() => {
@@ -683,7 +712,8 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
           currentGlyph.strokes,
           currentGlyph.advanceWidth,
           updatedVariants,
-          currentGlyph.rotation
+          currentGlyph.rotation,
+          currentGlyph.slant
         );
       } else {
         onUpdateGlyph(
@@ -691,7 +721,38 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
           currentGlyph.strokes,
           currentGlyph.advanceWidth,
           currentGlyph.variants,
-          newAngle
+          newAngle,
+          currentGlyph.slant
+        );
+      }
+    },
+    [isEditingVariant, variantsList, activeVariantId, onUpdateGlyph, currentChar, currentGlyph]
+  );
+
+  // Handler to adjust real-time horizontal slant skew angle around baseline
+  const handleSlantChange = useCallback(
+    (newSlantAngle: number) => {
+      setCharSlant(newSlantAngle);
+      if (isEditingVariant) {
+        const updatedVariants = variantsList.map((v) =>
+          v.id === activeVariantId ? { ...v, slant: newSlantAngle } : v
+        );
+        onUpdateGlyph(
+          currentChar,
+          currentGlyph.strokes,
+          currentGlyph.advanceWidth,
+          updatedVariants,
+          currentGlyph.rotation,
+          currentGlyph.slant
+        );
+      } else {
+        onUpdateGlyph(
+          currentChar,
+          currentGlyph.strokes,
+          currentGlyph.advanceWidth,
+          currentGlyph.variants,
+          currentGlyph.rotation,
+          newSlantAngle
         );
       }
     },
@@ -727,7 +788,8 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
         strokes,
         advanceWidth !== undefined ? advanceWidth : currentGlyph.advanceWidth,
         currentGlyph.variants,
-        currentGlyph.rotation
+        currentGlyph.rotation,
+        currentGlyph.slant
       );
     } else {
       const updatedVariants = variantsList.map((v) =>
@@ -740,10 +802,105 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
         currentGlyph.strokes,
         currentGlyph.advanceWidth,
         updatedVariants,
-        currentGlyph.rotation
+        currentGlyph.rotation,
+        currentGlyph.slant
       );
     }
   }, [activeVariantId, onUpdateGlyph, currentChar, currentGlyph, variantsList]);
+
+  // Permanently bake character slant skew into raw stroke coordinates
+  const handleBakeSlant = useCallback(() => {
+    if (charSlant === 0 || currentStrokes.length === 0) return;
+    setUndoStack((prev) => [...prev.slice(-49), cloneGlyphStrokes(currentStrokes)]);
+    setRedoStack([]);
+    const skewed = skewGlyphStrokes(currentStrokes, charSlant, guideConfig.baseline);
+    setCharSlant(0);
+    if (isEditingVariant) {
+      const updatedVariants = variantsList.map((v) =>
+        v.id === activeVariantId ? { ...v, strokes: skewed, slant: 0 } : v
+      );
+      onUpdateGlyph(
+        currentChar,
+        currentGlyph.strokes,
+        currentGlyph.advanceWidth,
+        updatedVariants,
+        currentGlyph.rotation,
+        currentGlyph.slant
+      );
+    } else {
+      onUpdateGlyph(
+        currentChar,
+        skewed,
+        currentGlyph.advanceWidth,
+        currentGlyph.variants,
+        currentGlyph.rotation,
+        0
+      );
+    }
+    if (onRecordHistory) {
+      onRecordHistory(`Bake ${charSlant > 0 ? `+${charSlant}` : charSlant}° slant into '${currentChar}'`);
+    }
+    setBeautifyNotice(
+      `Baked ${charSlant > 0 ? `+${charSlant}` : charSlant}° slant skew permanently into '${currentChar}' strokes!`
+    );
+    setTimeout(() => setBeautifyNotice(null), 3000);
+  }, [
+    charSlant,
+    currentStrokes,
+    guideConfig.baseline,
+    isEditingVariant,
+    variantsList,
+    activeVariantId,
+    onUpdateGlyph,
+    currentChar,
+    currentGlyph,
+    onRecordHistory,
+  ]);
+
+  // Batch apply current slant angle across all characters in the font
+  const handleBatchSlantAll = useCallback(
+    (angleToApply?: number) => {
+      const targetAngle = angleToApply !== undefined ? angleToApply : charSlant;
+      if (targetAngle === 0 || !onUpdateAllGlyphs) return;
+      setUndoStack((prev) => [...prev.slice(-49), cloneGlyphStrokes(currentStrokes)]);
+      setRedoStack([]);
+      const res = batchSlantAllGlyphs(glyphs, targetAngle, guideConfig.baseline);
+      onUpdateAllGlyphs(res.glyphs);
+      setCharSlant(0);
+      setSlant(targetAngle);
+      if (onRecordHistory) {
+        onRecordHistory(
+          `Batch slant ${targetAngle > 0 ? `+${targetAngle}` : targetAngle}° across ${res.modifiedCount} glyphs`
+        );
+      }
+      setBeautifyNotice(
+        `Applied ${targetAngle > 0 ? `+${targetAngle}` : targetAngle}° slant transformation across ${res.modifiedCount} characters!`
+      );
+      setTimeout(() => setBeautifyNotice(null), 3500);
+    },
+    [charSlant, onUpdateAllGlyphs, glyphs, guideConfig.baseline, currentStrokes, setSlant, onRecordHistory]
+  );
+
+  // Clean stray micro-fragments or isolated dots left behind after segment erasing
+  const handleCleanStrayFragments = useCallback(() => {
+    if (currentStrokes.length === 0) return;
+    const res = removeStrayFragments(currentStrokes, 12);
+    if (res.removedCount === 0) {
+      setBeautifyNotice(`No stray specks or micro-fragments (<12px) found in '${currentChar}'`);
+      setTimeout(() => setBeautifyNotice(null), 2000);
+      return;
+    }
+    setUndoStack((prev) => [...prev.slice(-49), cloneGlyphStrokes(currentStrokes)]);
+    setRedoStack([]);
+    updateActiveStrokes(res.strokes);
+    if (onRecordHistory) {
+      onRecordHistory(`Clean ${res.removedCount} stray fragments in '${currentChar}'`);
+    }
+    setBeautifyNotice(
+      `Cleaned ${res.removedCount} stray micro-fragment${res.removedCount === 1 ? '' : 's'} from '${currentChar}'`
+    );
+    setTimeout(() => setBeautifyNotice(null), 2500);
+  }, [currentStrokes, currentChar, updateActiveStrokes, onRecordHistory]);
 
   // Permanently bake character tilt into raw stroke points coordinates
   const handleBakeRotation = useCallback(() => {
@@ -762,7 +919,8 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
         currentGlyph.strokes,
         currentGlyph.advanceWidth,
         updatedVariants,
-        currentGlyph.rotation
+        currentGlyph.rotation,
+        currentGlyph.slant
       );
     } else {
       onUpdateGlyph(
@@ -770,7 +928,8 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
         baked,
         currentGlyph.advanceWidth,
         currentGlyph.variants,
-        0
+        0,
+        currentGlyph.slant
       );
     }
     setBeautifyNotice(`Baked ${charRotation > 0 ? `+${charRotation}` : charRotation}° tilt directly into '${currentChar}' stroke coordinates`);
@@ -1620,6 +1779,14 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
       ctx.restore();
     }
 
+    // Visual slant guide overlay when character has custom horizontal slant skew
+    if (charSlant !== 0 || showSlantPanel) {
+      drawSlantGuideOverlay(ctx, charSlant, guideConfig.baseline, pivotX, {
+        showAngleArc: true,
+        showHorizontalShiftBar: true,
+      });
+    }
+
     // Visual tilt guide axis line when character has custom rotation
     if (charRotation !== 0) {
       ctx.save();
@@ -1667,10 +1834,10 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
       ctx.translate(-pivotX, -pivotY);
     }
 
-    // Draw user ink strokes with real variable width
+    // Draw user ink strokes with real variable width (using effectiveStrokes for real-time slant skew)
     renderCanvasVariableStrokes(
       ctx,
-      currentStrokes,
+      effectiveStrokes,
       penSettings.baseWidth,
       penSettings.tool,
       penSettings.pressureSensitivity,
@@ -1681,10 +1848,10 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
     );
 
     // Draw visual indicator showing stroke width variation along the path
-    if (showWidthOverlay && currentStrokes.length > 0) {
+    if (showWidthOverlay && effectiveStrokes.length > 0) {
       drawStrokeWidthVisualIndicator(
         ctx,
-        currentStrokes,
+        effectiveStrokes,
         penSettings.baseWidth,
         penSettings.tool,
         penSettings.pressureSensitivity,
@@ -1699,9 +1866,9 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
       );
     }
 
-    // Pressure Map visualization layer: renders stroke data with varying thicknesses to visualize & balance pen pressure
-    if (showPressureHeatmap && currentStrokes.length > 0) {
-      renderPressureHeatmapLayer(ctx, currentStrokes, penSettings.baseWidth, {
+    // Pressure Map visualization layer: renders stroke data with varying thicknesses to visualize & balance pen pressure in real time
+    if (showPressureHeatmap) {
+      renderPressureHeatmapLayer(ctx, effectiveStrokes, penSettings.baseWidth, {
         palette: pressurePalette,
         showNumericBadges: showPressureBadges,
         showGlow: true,
@@ -1712,31 +1879,26 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
         thicknessScale: pressureThicknessScale,
         renderThicknessEnvelopes: true,
         liveCursorPt: hoverCanvasPt,
+        isActivelyDrawing: isDrawing,
+        showMinMaxCallouts: true,
+        showCanvasLegend: true,
       });
     }
 
-    // Selective Segment or Whole Stroke Eraser Circular Reticle
+    // Selective Segment or Whole Stroke Eraser Circular Reticle & Live Excision Highlight Overlay
     if (drawingMode === 'eraser' && eraserCursor && eraserCursor.visible) {
-      ctx.save();
-      const isSegment = eraserSubMode === 'segment';
-      const strokeColor = isSegment ? '#f43f5e' : '#f97316';
-      const fillColor = isSegment ? 'rgba(244, 63, 94, 0.12)' : 'rgba(249, 115, 22, 0.15)';
-
-      ctx.strokeStyle = strokeColor;
-      ctx.fillStyle = fillColor;
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.arc(eraserCursor.x, eraserCursor.y, eraserRadius, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-
-      // Center crosshair dot
-      ctx.fillStyle = strokeColor;
-      ctx.beginPath();
-      ctx.arc(eraserCursor.x, eraserCursor.y, 2.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+      const displayCursor =
+        charSlant !== 0
+          ? skewPoint({ x: eraserCursor.x, y: eraserCursor.y, pressure: 1 }, charSlant, guideConfig.baseline)
+          : eraserCursor;
+      drawEraserCanvasOverlay(
+        ctx,
+        effectiveStrokes,
+        displayCursor,
+        eraserRadius,
+        eraserSubMode,
+        penSettings.baseWidth
+      );
     }
 
     // Draw Bounding Box & Metric Centerlines Overlay
@@ -1868,9 +2030,9 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
     // -------------------------------------------------------------
     if (
       (simplifySettings.enabled || showSimplifyPanel || simplifySettings.showControlPoints) &&
-      currentStrokes.length > 0
+      effectiveStrokes.length > 0
     ) {
-      drawSimplifyCanvasOverlay(ctx, currentStrokes, simplifySettings);
+      drawSimplifyCanvasOverlay(ctx, effectiveStrokes, simplifySettings);
     }
 
     if (charRotation !== 0) {
@@ -1890,6 +2052,7 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
     ctx.restore();
   }, [
     currentStrokes,
+    effectiveStrokes,
     showGuides,
     showSlantGuides,
     slant,
@@ -1932,6 +2095,8 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
     ghostMaxY,
     activeGhostChar,
     charRotation,
+    charSlant,
+    showSlantPanel,
     pivotX,
     pivotY,
     showBoundingBox,
@@ -1941,6 +2106,7 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
     reflectionAxisX,
     reflectionAxisY,
     hoverCanvasPt,
+    isDrawing,
     gridSettings,
     simplifySettings,
     showSimplifyPanel,
@@ -1984,6 +2150,13 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
       x = pivotX + dx * cos - dy * sin;
       y = pivotY + dx * sin + dy * cos;
     }
+
+    // Inverse-skew around baseline if live slant preview is active so drawing & erasing match canvas ink
+    if (charSlant !== 0) {
+      const unskewed = skewPoint({ x, y, pressure: 1 }, -charSlant, guideConfig.baseline);
+      x = unskewed.x;
+      y = unskewed.y;
+    }
     
     // Check hardware pressure vs fallback
     let pressure = 1;
@@ -2016,7 +2189,7 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
       if (currentStrokes.length > 0) {
         let result =
           eraserSubMode === 'segment'
-            ? eraseStrokeSegments(currentStrokes, pt.x, pt.y, eraserRadius)
+            ? eraseStrokeSegments(currentStrokes, pt.x, pt.y, eraserRadius, taperCutEnds)
             : eraseWholeStrokesAtPoint(currentStrokes, pt.x, pt.y, eraserRadius);
 
         // Also erase mirrored points across reflection axes if reflection tool is enabled
@@ -2030,7 +2203,7 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
           for (const mPt of mirroredPts) {
             const symResult =
               eraserSubMode === 'segment'
-                ? eraseStrokeSegments(result.strokes, mPt.x, mPt.y, eraserRadius)
+                ? eraseStrokeSegments(result.strokes, mPt.x, mPt.y, eraserRadius, taperCutEnds)
                 : eraseWholeStrokesAtPoint(result.strokes, mPt.x, mPt.y, eraserRadius);
             if (symResult.changed) {
               result = { strokes: symResult.strokes, changed: true };
@@ -2117,10 +2290,11 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
               prevEraserPosRef.current.y,
               pt.x,
               pt.y,
-              eraserRadius
+              eraserRadius,
+              taperCutEnds
             );
           } else {
-            result = eraseStrokeSegments(currentStrokes, pt.x, pt.y, eraserRadius);
+            result = eraseStrokeSegments(currentStrokes, pt.x, pt.y, eraserRadius, taperCutEnds);
           }
 
           if (reflectionSettings.enabled) {
@@ -2149,16 +2323,28 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
                     pMPt.y,
                     mPt.x,
                     mPt.y,
-                    eraserRadius
+                    eraserRadius,
+                    taperCutEnds
                   )
-                : eraseStrokeSegments(result.strokes, mPt.x, mPt.y, eraserRadius);
+                : eraseStrokeSegments(result.strokes, mPt.x, mPt.y, eraserRadius, taperCutEnds);
               if (symResult.changed) {
                 result = { strokes: symResult.strokes, changed: true };
               }
             }
           }
         } else {
-          result = eraseWholeStrokesAtPoint(currentStrokes, pt.x, pt.y, eraserRadius);
+          if (prevEraserPosRef.current) {
+            result = eraseWholeStrokesAlongPath(
+              currentStrokes,
+              prevEraserPosRef.current.x,
+              prevEraserPosRef.current.y,
+              pt.x,
+              pt.y,
+              eraserRadius
+            );
+          } else {
+            result = eraseWholeStrokesAtPoint(currentStrokes, pt.x, pt.y, eraserRadius);
+          }
           if (reflectionSettings.enabled) {
             const mirroredPts = reflectPoint(
               pt,
@@ -2166,8 +2352,21 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
               reflectionAxisY,
               reflectionSettings.type
             );
-            for (const mPt of mirroredPts) {
-              const symResult = eraseWholeStrokesAtPoint(result.strokes, mPt.x, mPt.y, eraserRadius);
+            const prevMirroredPts = prevEraserPosRef.current
+              ? reflectPoint(
+                  prevEraserPosRef.current,
+                  reflectionAxisX,
+                  reflectionAxisY,
+                  reflectionSettings.type
+                )
+              : mirroredPts;
+
+            for (let i = 0; i < mirroredPts.length; i++) {
+              const mPt = mirroredPts[i];
+              const pMPt = prevMirroredPts[i] || mPt;
+              const symResult = prevEraserPosRef.current
+                ? eraseWholeStrokesAlongPath(result.strokes, pMPt.x, pMPt.y, mPt.x, mPt.y, eraserRadius)
+                : eraseWholeStrokesAtPoint(result.strokes, mPt.x, mPt.y, eraserRadius);
               if (symResult.changed) {
                 result = { strokes: symResult.strokes, changed: true };
               }
@@ -3066,6 +3265,32 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
                   {eraserRadius}px
                 </span>
               </div>
+
+              {/* Taper Cut Ends Toggle */}
+              {eraserSubMode === 'segment' && (
+                <label
+                  className="flex items-center gap-1 cursor-pointer select-none text-[11px] font-medium text-rose-800 bg-white/80 px-2 py-0.5 rounded border border-rose-200"
+                  title="Smoothly taper pressure at freshly sliced stroke endpoints so cut edges look natural"
+                >
+                  <input
+                    type="checkbox"
+                    checked={taperCutEnds}
+                    onChange={(e) => setTaperCutEnds(e.target.checked)}
+                    className="rounded border-rose-300 text-rose-600 focus:ring-0 w-3 h-3"
+                  />
+                  <span>Taper Cut</span>
+                </label>
+              )}
+
+              {/* Clean Stray Micro-Fragments Button */}
+              <button
+                onClick={handleCleanStrayFragments}
+                disabled={currentStrokes.length === 0}
+                className="px-2 py-0.5 bg-white hover:bg-rose-100 text-rose-700 border border-rose-200 disabled:opacity-40 rounded text-[11px] font-semibold transition-colors"
+                title="Remove tiny isolated ink specks left over from segment erasing"
+              >
+                Clean Specks
+              </button>
             </div>
           )}
 
@@ -6616,6 +6841,36 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
               />
             </div>
 
+            {/* Real-Time Character Slant Correction Slider (Skew Transformation) */}
+            <div className="flex items-center gap-2 bg-violet-50/80 border border-violet-200/80 px-2.5 py-1 rounded-lg">
+              <Italic className="w-3.5 h-3.5 text-violet-600 shrink-0" />
+              <div className="flex items-center gap-1 text-slate-700">
+                <span className="font-medium">'{currentChar}' Slant:</span>
+                <span className="font-mono font-semibold text-violet-700 tabular-nums">
+                  {charSlant > 0 ? `+${charSlant}` : charSlant}°
+                </span>
+              </div>
+              <input
+                type="range"
+                min="-25"
+                max="35"
+                step="1"
+                value={charSlant}
+                onChange={(e) => handleSlantChange(Number(e.target.value))}
+                className="w-24 accent-violet-600"
+                title="Real-time horizontal skew transformation anchored at the baseline — adjust slant angle without redrawing"
+              />
+              {charSlant !== 0 && (
+                <button
+                  onClick={() => handleSlantChange(0)}
+                  className="text-[10px] text-slate-400 hover:text-violet-700 underline font-medium ml-0.5"
+                  title="Reset character slant skew to 0°"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+
             {/* Character-Specific Rotation Slider */}
             <div className="flex items-center gap-2 bg-indigo-50/70 border border-indigo-200/80 px-2.5 py-1 rounded-lg">
               <RotateCw className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
@@ -6666,13 +6921,13 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
 
           {/* SVG Vector Render */}
           <div className="aspect-square bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-center p-4 relative overflow-hidden">
-            {currentStrokes.length > 0 ? (
+            {effectiveStrokes.length > 0 ? (
               <svg viewBox="0 0 800 800" className="w-full h-full">
                 <path
                   d={strokesToContourSvgPath(
                     charRotation !== 0
-                      ? rotateGlyphStrokes(currentStrokes, charRotation, pivotX, pivotY)
-                      : currentStrokes,
+                      ? rotateGlyphStrokes(effectiveStrokes, charRotation, pivotX, pivotY)
+                      : effectiveStrokes,
                     penSettings.baseWidth,
                     penSettings.tool,
                     penSettings.pressureSensitivity
@@ -6688,7 +6943,7 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
             )}
 
             <div className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded text-[10px] font-mono text-slate-400 bg-white/80 border border-slate-200">
-              {currentStrokes.length} stroke{currentStrokes.length === 1 ? '' : 's'}
+              {effectiveStrokes.length} stroke{effectiveStrokes.length === 1 ? '' : 's'}
             </div>
           </div>
 
@@ -6828,6 +7083,278 @@ export const GlyphStudio: React.FC<GlyphStudioProps> = ({
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>Generate Alternates</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Real-Time Pressure Visualization Heatmap Card */}
+        <div className="p-3.5 bg-gradient-to-br from-amber-50/90 via-rose-50/50 to-indigo-50/60 border border-amber-200/90 rounded-xl space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+              <Flame className={`w-3.5 h-3.5 ${showPressureHeatmap ? 'text-amber-600 animate-pulse' : 'text-slate-500'}`} />
+              <span>Real-Time Pressure Heatmap</span>
+            </span>
+            <button
+              onClick={() => setShowPressureHeatmap((prev) => !prev)}
+              className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-colors ${
+                showPressureHeatmap
+                  ? 'bg-amber-600 text-white shadow-2xs'
+                  : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              {showPressureHeatmap ? 'ON [M]' : 'OFF [M]'}
+            </button>
+          </div>
+
+          <p className="text-[11px] text-slate-600 leading-tight">
+            Displays a real-time color heatmap of pen stroke thickness while drawing, highlighting light upstrokes vs. heavy downstroke swells.
+          </p>
+
+          {/* Visual Gradient Bar */}
+          <div className="space-y-1">
+            <div
+              className="h-2.5 w-full rounded-full border border-slate-300/80 shadow-inner"
+              style={{
+                background:
+                  pressurePalette === 'penmanship-spectrum'
+                    ? 'linear-gradient(90deg, #eab308 0%, #10b981 35%, #3b82f6 70%, #e11d48 100%)'
+                    : pressurePalette === 'thermal'
+                    ? 'linear-gradient(90deg, #3b82f6 0%, #06b6d4 28%, #eab308 62%, #ef4444 100%)'
+                    : pressurePalette === 'ink-density'
+                    ? 'linear-gradient(90deg, #cbd5e1 0%, #64748b 45%, #334155 75%, #0f172a 100%)'
+                    : 'linear-gradient(90deg, #93c5fd 0%, #6366f1 50%, #1e1b4b 100%)',
+              }}
+            />
+            <div className="flex justify-between text-[9px] font-mono text-slate-500">
+              <span>Light (Hairline)</span>
+              <span>Balanced (100%)</span>
+              <span>Heavy (Swell)</span>
+            </div>
+          </div>
+
+          {/* Palette Selector */}
+          <div className="grid grid-cols-4 gap-1">
+            {(
+              [
+                { id: 'penmanship-spectrum', label: 'Penmanship' },
+                { id: 'thermal', label: 'Thermal' },
+                { id: 'light-to-dark', label: 'Cobalt' },
+                { id: 'ink-density', label: 'Ink Wash' },
+              ] as { id: PressureColorPalette; label: string }[]
+            ).map((pal) => (
+              <button
+                key={pal.id}
+                onClick={() => {
+                  setPressurePalette(pal.id);
+                  if (!showPressureHeatmap) setShowPressureHeatmap(true);
+                }}
+                className={`py-1 px-1 rounded text-[10px] font-semibold border transition-colors truncate ${
+                  pressurePalette === pal.id
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                {pal.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Live Metrics Summary */}
+          {effectiveStrokes.length > 0 && (
+            <div className="grid grid-cols-3 gap-1.5 pt-1 border-t border-amber-200/60 text-center">
+              <div className="bg-white/80 rounded p-1.5 border border-amber-200/60">
+                <div className="text-[9px] text-slate-400 font-mono uppercase">Min Width</div>
+                <div className="text-xs font-mono font-bold text-sky-600">
+                  {pressureStats.minThickness.toFixed(1)}px
+                </div>
+              </div>
+              <div className="bg-white/80 rounded p-1.5 border border-amber-200/60">
+                <div className="text-[9px] text-slate-400 font-mono uppercase">Avg Force</div>
+                <div className="text-xs font-mono font-bold text-emerald-600">
+                  {Math.round(pressureStats.avg * 100)}%
+                </div>
+              </div>
+              <div className="bg-white/80 rounded p-1.5 border border-amber-200/60">
+                <div className="text-[9px] text-slate-400 font-mono uppercase">Max Swell</div>
+                <div className="text-xs font-mono font-bold text-rose-600">
+                  {pressureStats.maxThickness.toFixed(1)}px
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Real-Time Slant Correction (Skew Transformation) Card */}
+        <div className="p-3.5 bg-violet-50/60 border border-violet-200/90 rounded-xl space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+              <Italic className="w-3.5 h-3.5 text-violet-600" />
+              <span>Real-Time Slant Correction</span>
+            </span>
+            <span
+              className={`text-[10px] font-mono px-1.5 py-0.5 rounded font-semibold ${
+                charSlant !== 0 ? 'bg-violet-600 text-white' : 'bg-slate-200/70 text-slate-600'
+              }`}
+            >
+              {charSlant > 0 ? `+${charSlant}` : charSlant}° ({getSlantDescription(charSlant).title})
+            </span>
+          </div>
+
+          <p className="text-[11px] text-slate-600 leading-tight">
+            Applies a horizontal shear transformation (<code className="font-mono text-[10px]">tan θ</code>) anchored to the baseline so horizontal crossbars remain level without redrawing.
+          </p>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-slate-600">
+              <span className="font-medium">Skew Angle Slider</span>
+              <button
+                onClick={() => setShowSlantPanel((prev) => !prev)}
+                className="text-[10px] font-mono text-violet-700 hover:underline"
+              >
+                {showSlantPanel ? 'Hide Guides' : 'Show Slant Grid'}
+              </button>
+            </div>
+            <input
+              type="range"
+              min="-25"
+              max="35"
+              step="1"
+              value={charSlant}
+              onChange={(e) => handleSlantChange(Number(e.target.value))}
+              className="w-full accent-violet-600"
+            />
+            <div className="flex justify-between text-[10px] text-slate-400 font-mono">
+              <span>-25° (Backhand)</span>
+              <span>0° (Upright)</span>
+              <span>+35° (Script)</span>
+            </div>
+          </div>
+
+          {/* Calligraphic Slant Presets */}
+          <div className="flex items-center gap-1 flex-wrap">
+            {SLANT_PRESETS.map((preset: SlantPreset) => (
+              <button
+                key={preset.angle}
+                onClick={() => handleSlantChange(preset.angle)}
+                className={`px-2 py-0.5 text-[10px] font-mono rounded border transition-colors ${
+                  charSlant === preset.angle
+                    ? 'bg-violet-600 border-violet-600 text-white font-semibold'
+                    : 'bg-white border-violet-200 text-slate-700 hover:bg-violet-100/60'
+                }`}
+                title={`${preset.label}: ${preset.description}`}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Bake or Apply to All Glyphs */}
+          <div className="flex items-center gap-1.5 pt-1 border-t border-violet-200/70">
+            <button
+              onClick={handleBakeSlant}
+              disabled={charSlant === 0 || currentStrokes.length === 0}
+              className="flex-1 py-1.5 px-2 bg-violet-600 hover:bg-violet-700 text-white disabled:opacity-40 rounded-lg text-xs font-semibold transition-colors"
+              title="Permanently bake this skew angle into the stroke coordinates and reset slider to 0°"
+            >
+              Bake Skew
+            </button>
+            {onUpdateAllGlyphs && (
+              <button
+                onClick={() => handleBatchSlantAll(charSlant)}
+                disabled={charSlant === 0}
+                className="py-1.5 px-2 bg-white hover:bg-violet-100 border border-violet-200 text-violet-800 disabled:opacity-40 rounded-lg text-xs font-medium transition-colors"
+                title="Apply this slant angle across all drawn characters in the font"
+              >
+                Apply to All
+              </button>
+            )}
+            {charSlant !== 0 && (
+              <button
+                onClick={() => handleSlantChange(0)}
+                className="py-1.5 px-2 text-rose-600 hover:bg-rose-50 border border-rose-200 rounded-lg text-xs font-medium transition-colors"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Dedicated Selective Segment Eraser Card */}
+        <div className="p-3.5 bg-rose-50/60 border border-rose-200/90 rounded-xl space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+              <Eraser className="w-3.5 h-3.5 text-rose-600" />
+              <span>Selective Segment Eraser</span>
+            </span>
+            <button
+              onClick={() => {
+                setDrawingMode((prev) => (prev === 'eraser' ? 'pen' : 'eraser'));
+                setShowEraserPanel((prev) => !prev);
+              }}
+              className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-colors ${
+                drawingMode === 'eraser'
+                  ? 'bg-rose-600 text-white shadow-2xs'
+                  : 'bg-white border border-rose-200 text-rose-700 hover:bg-rose-100'
+              }`}
+            >
+              {drawingMode === 'eraser' ? 'Active [E]' : 'Use Eraser [E]'}
+            </button>
+          </div>
+
+          <p className="text-[11px] text-slate-600 leading-tight">
+            Surgically slices and removes overshoots or unwanted stroke segments without clearing the entire character.
+            {showEraserPanel && eraserCursor?.visible && (
+              <span className="ml-1 font-mono text-rose-700 font-semibold">
+                ({getEraserIntersectedStrokes(effectiveStrokes, eraserCursor.x, eraserCursor.y, eraserRadius, eraserSubMode).affectedStrokeCount} hit)
+              </span>
+            )}
+          </p>
+
+          <div className="grid grid-cols-2 gap-1 p-0.5 bg-white rounded-lg border border-rose-200">
+            <button
+              onClick={() => {
+                setDrawingMode('eraser');
+                setEraserSubMode('segment');
+              }}
+              className={`py-1 rounded text-[11px] font-semibold transition-colors ${
+                drawingMode === 'eraser' && eraserSubMode === 'segment'
+                  ? 'bg-rose-600 text-white'
+                  : 'text-slate-700 hover:bg-rose-50'
+              }`}
+            >
+              Segment Cut
+            </button>
+            <button
+              onClick={() => {
+                setDrawingMode('eraser');
+                setEraserSubMode('whole');
+              }}
+              className={`py-1 rounded text-[11px] font-semibold transition-colors ${
+                drawingMode === 'eraser' && eraserSubMode === 'whole'
+                  ? 'bg-amber-600 text-white'
+                  : 'text-slate-700 hover:bg-rose-50'
+              }`}
+            >
+              Whole Stroke
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <label className="flex items-center gap-1.5 cursor-pointer select-none text-slate-700">
+              <input
+                type="checkbox"
+                checked={taperCutEnds}
+                onChange={(e) => setTaperCutEnds(e.target.checked)}
+                className="rounded border-rose-300 text-rose-600 focus:ring-0 w-3.5 h-3.5"
+              />
+              <span>Taper sliced ends</span>
+            </label>
+            <button
+              onClick={handleCleanStrayFragments}
+              disabled={currentStrokes.length === 0}
+              className="px-2 py-1 bg-white hover:bg-rose-100 border border-rose-200 text-rose-700 disabled:opacity-40 rounded text-[11px] font-semibold transition-colors"
+            >
+              Clean Specks
             </button>
           </div>
         </div>

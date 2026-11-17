@@ -147,6 +147,247 @@ export function generatePrintableTemplateCanvas(): HTMLCanvasElement {
   return canvas;
 }
 
+export interface PopulatedTemplateOptions {
+  title?: string;
+  subtitle?: string;
+  renderMode?: 'solid' | 'ghost-trace';
+  inkColor?: string;
+  strokeWidth?: number;
+  showWatermarksForEmpty?: boolean;
+  customCharOrder?: string[];
+}
+
+/**
+ * Generates an A4 8x8 Template Sheet populated with extracted character strokes
+ * placed accurately on each cell's typographic baseline.
+ */
+export function generatePopulatedTemplateCanvas(
+  glyphStrokesMap: Record<string, GlyphStroke[]>,
+  options?: PopulatedTemplateOptions
+): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  const width = 2480; // A4 300dpi width
+  const height = 3508; // A4 300dpi height
+  canvas.width = width;
+  canvas.height = height;
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  const renderMode = options?.renderMode ?? 'solid';
+  const inkColor = options?.inkColor ?? '#0f172a';
+  const baseStrokeW = options?.strokeWidth ?? 14;
+  const showEmptyWatermarks = options?.showWatermarksForEmpty ?? true;
+  const charList = options?.customCharOrder ?? TEMPLATE_CHARS;
+
+  // Background
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, width, height);
+
+  // Header
+  ctx.fillStyle = '#0f172a';
+  ctx.font = 'bold 60px "Plus Jakarta Sans", sans-serif';
+  ctx.fillText(
+    options?.title || 'ScriptCraft Populated Character Template Sheet',
+    140,
+    180
+  );
+
+  const populatedCount = charList.filter(
+    (c) => glyphStrokesMap[c] && glyphStrokesMap[c].length > 0
+  ).length;
+
+  ctx.fillStyle = '#475569';
+  ctx.font = '30px "Plus Jakarta Sans", sans-serif';
+  ctx.fillText(
+    options?.subtitle ||
+      `Extracted Characters: ${populatedCount}/${charList.length} populated  ·  Mode: ${
+        renderMode === 'ghost-trace' ? 'Tracing Guide Overlay' : 'Solid Ink Specimen'
+      }`,
+    140,
+    238
+  );
+
+  // Registration corner markers for automatic scanner alignment
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = '#111827';
+  ctx.fillStyle = '#111827';
+  // Top left
+  ctx.strokeRect(100, 100, 40, 40);
+  ctx.fillRect(115, 115, 10, 10);
+  // Top right
+  ctx.strokeRect(width - 140, 100, 40, 40);
+  ctx.fillRect(width - 125, 115, 10, 10);
+  // Bottom left
+  ctx.strokeRect(100, height - 140, 40, 40);
+  ctx.fillRect(115, height - 125, 10, 10);
+  // Bottom right
+  ctx.strokeRect(width - 140, height - 140, 40, 40);
+  ctx.fillRect(width - 125, height - 125, 10, 10);
+
+  // Grid coordinates
+  const gridStartX = 140;
+  const gridStartY = 340;
+  const gridWidth = width - 280;
+  const gridHeight = height - 520;
+
+  const cellW = gridWidth / TEMPLATE_COLS;
+  const cellH = gridHeight / TEMPLATE_ROWS;
+
+  for (let row = 0; row < TEMPLATE_ROWS; row++) {
+    for (let col = 0; col < TEMPLATE_COLS; col++) {
+      const idx = row * TEMPLATE_COLS + col;
+      if (idx >= charList.length) continue;
+      const char = charList[idx];
+      const strokes = glyphStrokesMap[char];
+      const hasExtractedStrokes = strokes && strokes.length > 0;
+
+      const x = gridStartX + col * cellW;
+      const y = gridStartY + row * cellH;
+
+      // Cell background highlight if populated
+      ctx.fillStyle = hasExtractedStrokes ? '#ffffff' : '#f8fafc';
+      ctx.fillRect(x, y, cellW, cellH);
+
+      // Cell border
+      ctx.strokeStyle = hasExtractedStrokes ? '#94a3b8' : '#cbd5e1';
+      ctx.lineWidth = hasExtractedStrokes ? 2.5 : 2;
+      ctx.strokeRect(x, y, cellW, cellH);
+
+      // Character Label in top left
+      ctx.fillStyle = hasExtractedStrokes ? '#0f172a' : '#94a3b8';
+      ctx.font = 'bold 34px monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(char, x + 16, y + 42);
+
+      // Status badge in top right if extracted
+      if (hasExtractedStrokes) {
+        ctx.fillStyle = '#10b981';
+        ctx.beginPath();
+        ctx.arc(x + cellW - 24, y + 26, 7, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Internal guidelines inside each box
+      const baselineY = y + cellH * 0.75;
+      const xHeightY = y + cellH * 0.5;
+      const capHeightY = y + cellH * 0.3;
+
+      // Baseline (solid light gray)
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(x + 10, baselineY);
+      ctx.lineTo(x + cellW - 10, baselineY);
+      ctx.stroke();
+
+      // X-height (dashed)
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath();
+      ctx.moveTo(x + 10, xHeightY);
+      ctx.lineTo(x + cellW - 10, xHeightY);
+      ctx.stroke();
+
+      // Cap-height (dashed)
+      ctx.beginPath();
+      ctx.moveTo(x + 10, capHeightY);
+      ctx.lineTo(x + cellW - 10, capHeightY);
+      ctx.stroke();
+
+      ctx.setLineDash([]);
+
+      if (hasExtractedStrokes) {
+        // Compute horizontal bounds of the extracted strokes so we center horizontally in the cell
+        let minX = Infinity;
+        let maxX = -Infinity;
+        for (const s of strokes) {
+          for (const pt of s) {
+            if (pt.x < minX) minX = pt.x;
+            if (pt.x > maxX) maxX = pt.x;
+          }
+        }
+        const strokeCenterX = minX !== Infinity ? (minX + maxX) / 2 : CANVAS_SIZE / 2;
+
+        // Vertical scale: map (CANVAS_BASELINE - CANVAS_CAP_HEIGHT = 360px) to (baselineY - capHeightY = cellH * 0.45)
+        const targetCapSpan = baselineY - capHeightY;
+        const sourceCapSpan = CANVAS_BASELINE - CANVAS_CAP_HEIGHT; // 360
+        const scale = targetCapSpan / sourceCapSpan;
+        const cellCenterX = x + cellW / 2;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x + 4, y + 4, cellW - 8, cellH - 8);
+        ctx.clip();
+
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle =
+          renderMode === 'ghost-trace' ? 'rgba(99, 102, 241, 0.35)' : inkColor;
+
+        for (const s of strokes) {
+          if (!s || s.length === 0) continue;
+          ctx.beginPath();
+          const p0x = cellCenterX + (s[0].x - strokeCenterX) * scale;
+          const p0y = baselineY + (s[0].y - CANVAS_BASELINE) * scale;
+          ctx.moveTo(p0x, p0y);
+
+          if (s.length === 1) {
+            ctx.lineTo(p0x + 0.5, p0y + 0.5);
+          } else {
+            for (let i = 1; i < s.length; i++) {
+              const px = cellCenterX + (s[i].x - strokeCenterX) * scale;
+              const py = baselineY + (s[i].y - CANVAS_BASELINE) * scale;
+              ctx.lineTo(px, py);
+            }
+          }
+          const avgP =
+            s.reduce((acc, pt) => acc + (pt.pressure ?? 1), 0) / s.length;
+          ctx.lineWidth = Math.max(4, baseStrokeW * scale * avgP);
+          ctx.stroke();
+        }
+        ctx.restore();
+      } else if (showEmptyWatermarks) {
+        // Faint watermark guide for unpopulated slots
+        ctx.fillStyle = '#f1f5f9';
+        ctx.font = 'bold 115px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(char, x + cellW / 2, baselineY);
+        ctx.textAlign = 'left';
+      }
+    }
+  }
+
+  // Footer instructions
+  ctx.fillStyle = '#64748b';
+  ctx.font = '26px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(
+    'ScriptCraft Character Extraction Template  ·  Ready for printing, tracing, or optical re-scanning.',
+    140,
+    height - 80
+  );
+
+  return canvas;
+}
+
+/**
+ * Download the populated character template sheet as a high-res PNG
+ */
+export function downloadPopulatedTemplate(
+  glyphStrokesMap: Record<string, GlyphStroke[]>,
+  options?: PopulatedTemplateOptions,
+  filename = 'ScriptCraft_Extracted_Template.png'
+): void {
+  const canvas = generatePopulatedTemplateCanvas(glyphStrokesMap, options);
+  const link = document.createElement('a');
+  link.download = filename;
+  link.href = canvas.toDataURL('image/png');
+  link.click();
+}
+
 /**
  * Download the generated printable template as PNG
  */

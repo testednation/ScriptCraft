@@ -6,21 +6,33 @@ import {
   Copy,
   Laptop,
   Eye,
-  Sliders,
   Type,
-  RotateCcw,
   RefreshCw,
   Sparkles,
-  Layers,
   Split,
   MoveHorizontal,
   CheckCircle2,
   AlertCircle,
-  EyeOff,
+  LayoutGrid,
+  FileText,
+  Columns,
+  PenTool,
+  Image as ImageIcon,
+  Ruler,
+  Grid,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
-import { FontMetadata, GlyphData, KerningMap, LigatureData } from '../types/font';
-import { buildOpenTypeFont, registerLiveFontFace } from '../utils/fontEngine';
+import { FontMetadata, GlyphData, KerningMap, LigatureData, GlyphStroke } from '../types/font';
+import {
+  buildOpenTypeFont,
+  registerLiveFontFace,
+  CANVAS_BASELINE,
+  rotateGlyphStrokes,
+  skewGlyphStrokes,
+  strokesToSvgPath,
+} from '../utils/fontEngine';
+import { strokesToContourSvgPath } from '../utils/strokeWidthDynamics';
+import { downloadPopulatedTemplate, TEMPLATE_CHARS } from '../utils/templateScanner';
 
 interface ExportModalProps {
   isOpen: boolean;
@@ -35,6 +47,7 @@ interface ExportModalProps {
   pressureSensitivity?: boolean;
   nibAngle?: number;
   onOpenOfflineExport?: () => void;
+  onSelectCharForStudio?: (char: string) => void;
 }
 
 const INK_PRESETS = [
@@ -80,6 +93,58 @@ const PAPER_PRESETS = [
   },
 ];
 
+const CHARACTER_SHEET_GROUPS = [
+  {
+    id: 'uppercase',
+    label: 'Uppercase',
+    chars: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split(''),
+  },
+  {
+    id: 'lowercase',
+    label: 'Lowercase',
+    chars: 'abcdefghijklmnopqrstuvwxyz'.split(''),
+  },
+  {
+    id: 'numerals',
+    label: 'Numerals',
+    chars: '0123456789'.split(''),
+  },
+  {
+    id: 'punctuation',
+    label: 'Punctuation',
+    chars: ['.', ',', '!', '?', '-', '+', '=', '/', ':', ';', "'", '"', '(', ')', '&'],
+  },
+] as const;
+
+const ALL_STANDARD_CHARS: string[] = CHARACTER_SHEET_GROUPS.flatMap((g) => [...g.chars]);
+
+const PARAGRAPH_SPECIMEN_TEMPLATES = [
+  {
+    id: 'editorial',
+    label: 'Editorial Paragraph',
+    title: 'On the Art of Handwritten Typography',
+    body: 'Every handwritten letter carries the unmistakable rhythm of the human hand. When individual glyphs gather into words and sentences, subtle variations in slant, pressure, and baseline flow transform digital text into an intimate, living manuscript.',
+  },
+  {
+    id: 'correspondence',
+    label: 'Personal Letter',
+    title: 'Autumn Correspondence — October 14, 2026',
+    body: 'Dear Friend, I am writing to you from the quiet studio desk by the window. Outside, golden leaves drift across the courtyard while I test the newly inked characters of this typeface. Tell me how the letters read on your page!',
+  },
+  {
+    id: 'pangram',
+    label: 'Pangram & Numerals',
+    title: 'Full Alphabet & Numeric Rhythm Check',
+    body: 'Sphinx of black quartz, judge my vow! The quick brown fox jumps over 12 lazy dogs & 345 sleeping cats at 6:48 PM (90% complete). Pack my box with five dozen liquor jugs.',
+  },
+  {
+    id: 'poetry',
+    label: 'Verse & Cadence',
+    title: 'Nocturne in Ink & Paper',
+    body: 'Beneath the silver lantern light,\nA slender nib begins to glide;\nFrom hairline upstroke, swift and bright,\nTo shaded swells where thoughts reside.',
+  },
+] as const;
+
 const DEFAULT_SAMPLE_TEXT =
   'The quick brown fox jumps over the lazy dog. Wait for the little butterfly in the starlight.';
 
@@ -96,10 +161,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   pressureSensitivity = true,
   nibAngle = 45,
   onOpenOfflineExport,
+  onSelectCharForStudio,
 }) => {
   const [copiedCss, setCopiedCss] = useState(false);
   const [activeTab, setActiveTab] = useState<'mac' | 'win' | 'ios' | 'web'>('mac');
   const [isExporting, setIsExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [isExportingSheetPng, setIsExportingSheetPng] = useState(false);
 
   // Live Font Preview State
   const [previewFontFamily, setPreviewFontFamily] = useState<string | null>(null);
@@ -114,12 +182,36 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [inkColor, setInkColor] = useState<string>('#0f172a');
   const [activePreset, setActivePreset] = useState<'sample' | 'ligatures' | 'kerning' | 'pangram' | 'alphabet'>('sample');
 
+  // Real-Time Character Sheet & Sample Paragraph Thumbnail State
+  const [sheetLayoutMode, setSheetLayoutMode] = useState<'split' | 'grid' | 'waterfall' | 'template'>('split');
+  const [templateExtractSource, setTemplateExtractSource] = useState<'all-active' | 'paragraph-only'>('all-active');
+  const [templateExtractRenderMode, setTemplateExtractRenderMode] = useState<'solid' | 'ghost-trace'>('solid');
+  const [sheetCategoryFilter, setSheetCategoryFilter] = useState<
+    'active' | 'all' | 'uppercase' | 'lowercase' | 'numerals' | 'punctuation'
+  >('active');
+  const [thumbnailRenderStyle, setThumbnailRenderStyle] = useState<'font' | 'vector'>('font');
+  const [showThumbGuidelines, setShowThumbGuidelines] = useState<boolean>(true);
+  const [selectedParagraphTemplate, setSelectedParagraphTemplate] = useState<
+    'editorial' | 'correspondence' | 'pangram' | 'poetry' | 'custom'
+  >('editorial');
+  const [selectedSheetChar, setSelectedSheetChar] = useState<string | null>(null);
+  const [hoveredSheetChar, setHoveredSheetChar] = useState<string | null>(null);
+  const [paragraphFontSize, setParagraphFontSize] = useState<number>(24);
+  const [paragraphLineHeight, setParagraphLineHeight] = useState<number>(1.55);
+
   const registeredFontFamilyRef = useRef<string | null>(null);
 
-  const validGlyphsCount = useMemo(
-    () => Object.values(glyphs).filter((g) => g.strokes && g.strokes.length > 0).length,
-    [glyphs]
-  );
+  const activeGlyphCharsSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const [char, g] of Object.entries(glyphs)) {
+      if (g && g.strokes && g.strokes.length > 0) {
+        set.add(char);
+      }
+    }
+    return set;
+  }, [glyphs]);
+
+  const validGlyphsCount = activeGlyphCharsSet.size;
 
   const activeKernPairs = useMemo(
     () => Object.entries(kerningMap).filter(([_, v]) => v !== 0),
@@ -130,6 +222,105 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     () => Object.values(ligaturesMap).filter((l) => l.strokes && l.strokes.length > 0),
     [ligaturesMap]
   );
+
+  // Filtered characters for the Character Sheet thumbnail matrix
+  const filteredSheetChars = useMemo(() => {
+    if (sheetCategoryFilter === 'active') {
+      const standardActive = ALL_STANDARD_CHARS.filter((c) => activeGlyphCharsSet.has(c));
+      const extraActive = Object.keys(glyphs).filter(
+        (c) => activeGlyphCharsSet.has(c) && !ALL_STANDARD_CHARS.includes(c)
+      );
+      return [...standardActive, ...extraActive];
+    }
+    if (sheetCategoryFilter === 'all') {
+      return ALL_STANDARD_CHARS;
+    }
+    const group = CHARACTER_SHEET_GROUPS.find((g) => g.id === sheetCategoryFilter);
+    return group ? [...group.chars] : ALL_STANDARD_CHARS;
+  }, [sheetCategoryFilter, activeGlyphCharsSet, glyphs]);
+
+  // Active paragraph text for the Character Sheet specimen preview
+  const activeParagraphSpecimen = useMemo(() => {
+    if (selectedParagraphTemplate === 'custom') {
+      return {
+        title: `${metadata.familyName || 'MyHandwriting'} — Live Custom Specimen`,
+        body: sampleText || DEFAULT_SAMPLE_TEXT,
+      };
+    }
+    const found = PARAGRAPH_SPECIMEN_TEMPLATES.find((t) => t.id === selectedParagraphTemplate);
+    return found || PARAGRAPH_SPECIMEN_TEMPLATES[0];
+  }, [selectedParagraphTemplate, sampleText, metadata.familyName]);
+
+  // Analyze how many unique characters in the sample paragraph are drawn vs missing
+  const paragraphCoverageStats = useMemo(() => {
+    const text = activeParagraphSpecimen.body;
+    const uniqueNonSpace = Array.from(new Set(text.replace(/\s+/g, '').split('')));
+    const drawnInParagraph = uniqueNonSpace.filter((c) => activeGlyphCharsSet.has(c));
+    const missingInParagraph = uniqueNonSpace.filter((c) => !activeGlyphCharsSet.has(c));
+    const coveragePct =
+      uniqueNonSpace.length > 0
+        ? Math.round((drawnInParagraph.length / uniqueNonSpace.length) * 100)
+        : 100;
+    return {
+      totalUnique: uniqueNonSpace.length,
+      drawnCount: drawnInParagraph.length,
+      missingChars: missingInParagraph,
+      coveragePct,
+    };
+  }, [activeParagraphSpecimen.body, activeGlyphCharsSet]);
+
+  // Helper to get transformed strokes (with character slant & rotation) for vector thumbnail rendering
+  const getEffectiveGlyphStrokes = (char: string) => {
+    const g = glyphs[char];
+    if (!g || !g.strokes || g.strokes.length === 0) return [];
+    let strokes = g.strokes;
+    if (g.slant && g.slant !== 0) {
+      strokes = skewGlyphStrokes(strokes, g.slant, CANVAS_BASELINE);
+    }
+    if (g.rotation && g.rotation !== 0) {
+      strokes = rotateGlyphStrokes(strokes, g.rotation);
+    }
+    return strokes;
+  };
+
+  // Build extracted strokes map for the 8x8 Template Sheet based on selected source
+  const extractedTemplateStrokesMap = useMemo(() => {
+    const map: Record<string, GlyphStroke[]> = {};
+    const paragraphChars = new Set(activeParagraphSpecimen.body.split(''));
+
+    for (const ch of TEMPLATE_CHARS) {
+      if (templateExtractSource === 'paragraph-only' && !paragraphChars.has(ch)) {
+        continue;
+      }
+      if (activeGlyphCharsSet.has(ch)) {
+        const g = glyphs[ch];
+        if (g && g.strokes && g.strokes.length > 0) {
+          let s = g.strokes;
+          if (g.slant && g.slant !== 0) {
+            s = skewGlyphStrokes(s, g.slant, CANVAS_BASELINE);
+          }
+          if (g.rotation && g.rotation !== 0) {
+            s = rotateGlyphStrokes(s, g.rotation);
+          }
+          map[ch] = s;
+        }
+      }
+    }
+    return map;
+  }, [templateExtractSource, activeParagraphSpecimen.body, activeGlyphCharsSet, glyphs]);
+
+  const handleDownloadExtractedTemplateSheet = () => {
+    downloadPopulatedTemplate(
+      extractedTemplateStrokesMap,
+      {
+        title: `${metadata.familyName || 'MyHandwriting'} — Extracted Character Template`,
+        renderMode: templateExtractRenderMode,
+        inkColor: inkColor,
+        strokeWidth: baseWidth,
+      },
+      `${(metadata.familyName || 'MyHandwriting').replace(/\s+/g, '_')}_Template_Sheet.png`
+    );
+  };
 
   // Compile and register the font dynamically in the browser runtime
   const compileLiveFont = () => {
@@ -231,6 +422,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   const handleDownloadTTF = () => {
     setIsExporting(true);
+    setExportError(null);
     try {
       const font = buildOpenTypeFont(
         metadata,
@@ -253,9 +445,181 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       });
     } catch (err) {
       console.error('Failed to export TTF:', err);
-      alert('Error building font: ' + (err instanceof Error ? err.message : String(err)));
+      setExportError('Error building font: ' + (err instanceof Error ? err.message : String(err)));
     } finally {
       setIsExporting(false);
+    }
+  };
+
+  // Export high-resolution Character Sheet + Sample Paragraph Specimen PNG
+  const handleDownloadCharacterSheetPng = async () => {
+    setIsExportingSheetPng(true);
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1600;
+      canvas.height = 1080;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const isDark = paperTheme === 'dark';
+      ctx.fillStyle = isDark ? '#0f172a' : '#faf9f5';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // Border frame
+      ctx.strokeStyle = isDark ? '#334155' : '#e2e8f0';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(32, 32, canvas.width - 64, canvas.height - 64);
+
+      // Header Banner
+      ctx.fillStyle = isDark ? '#f8fafc' : '#0f172a';
+      ctx.font = 'bold 34px "Plus Jakarta Sans", -apple-system, sans-serif';
+      ctx.fillText(`${metadata.familyName || 'MyHandwriting'} — Character Sheet & Type Specimen`, 64, 92);
+
+      ctx.fillStyle = isDark ? '#94a3b8' : '#64748b';
+      ctx.font = '16px monospace';
+      ctx.fillText(
+        `Style: ${metadata.styleName || 'Regular'}  ·  Designer: ${metadata.designer || 'Studio User'}  ·  Active Glyphs: ${validGlyphsCount}  ·  Ligatures: ${activeLigaturesList.length}  ·  Kerning Pairs: ${activeKernPairs.length}`,
+        64,
+        124
+      );
+
+      // Divider
+      ctx.strokeStyle = isDark ? '#1e293b' : '#e2e8f0';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(64, 146);
+      ctx.lineTo(canvas.width - 64, 146);
+      ctx.stroke();
+
+      // Left Column: Active Character Sheet Grid (11 cols x 7 rows)
+      const charsToDraw = ALL_STANDARD_CHARS;
+      const cols = 11;
+      const cellW = 74;
+      const cellH = 82;
+      const startX = 64;
+      const startY = 172;
+
+      const fontFam = previewFontFamily ? `"${previewFontFamily}", cursive, sans-serif` : 'cursive, sans-serif';
+      const activeInk = isDark && inkColor === '#0f172a' ? '#f8fafc' : inkColor;
+
+      charsToDraw.forEach((ch, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        const x = startX + col * (cellW + 6);
+        const y = startY + row * (cellH + 6);
+        const hasGlyph = activeGlyphCharsSet.has(ch);
+
+        ctx.fillStyle = hasGlyph
+          ? isDark
+            ? '#1e293b'
+            : '#ffffff'
+          : isDark
+          ? 'rgba(30, 41, 59, 0.35)'
+          : 'rgba(241, 245, 249, 0.6)';
+        ctx.fillRect(x, y, cellW, cellH);
+
+        ctx.strokeStyle = hasGlyph
+          ? isDark
+            ? '#475569'
+            : '#cbd5e1'
+          : isDark
+          ? '#1e293b'
+          : '#e2e8f0';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x, y, cellW, cellH);
+
+        // Baseline guide
+        ctx.strokeStyle = isDark ? 'rgba(99, 102, 241, 0.22)' : 'rgba(99, 102, 241, 0.18)';
+        ctx.beginPath();
+        ctx.moveTo(x + 6, y + 54);
+        ctx.lineTo(x + cellW - 6, y + 54);
+        ctx.stroke();
+
+        // Corner label
+        ctx.fillStyle = isDark ? '#64748b' : '#94a3b8';
+        ctx.font = 'bold 10px monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(ch, x + 5, y + 13);
+
+        // Glyph render
+        if (hasGlyph) {
+          ctx.fillStyle = activeInk;
+          ctx.font = `36px ${fontFam}`;
+          ctx.textAlign = 'center';
+          ctx.fillText(ch, x + cellW / 2, y + 53);
+        } else {
+          ctx.fillStyle = isDark ? '#334155' : '#cbd5e1';
+          ctx.font = '20px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(ch, x + cellW / 2, y + 48);
+        }
+      });
+
+      // Right Column: Sample Paragraph Specimen
+      const rightX = 960;
+      const rightW = canvas.width - rightX - 64;
+
+      ctx.fillStyle = isDark ? '#94a3b8' : '#475569';
+      ctx.font = 'bold 14px monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText('SAMPLE PARAGRAPH SPECIMEN', rightX, 190);
+
+      ctx.fillStyle = isDark ? '#e2e8f0' : '#1e293b';
+      ctx.font = 'bold 18px "Plus Jakarta Sans", sans-serif';
+      ctx.fillText(activeParagraphSpecimen.title, rightX, 224);
+
+      // Wrap paragraph text
+      ctx.fillStyle = activeInk;
+      ctx.font = `34px ${fontFam}`;
+      const paragraphs = activeParagraphSpecimen.body.split('\n');
+      let cursorY = 285;
+      const lineHeightPx = 50;
+
+      for (const para of paragraphs) {
+        const words = para.split(' ');
+        let currentLine = '';
+        for (const word of words) {
+          const testLine = currentLine ? `${currentLine} ${word}` : word;
+          const m = ctx.measureText(testLine);
+          if (m.width > rightW && currentLine) {
+            ctx.fillText(currentLine, rightX, cursorY);
+            currentLine = word;
+            cursorY += lineHeightPx;
+          } else {
+            currentLine = testLine;
+          }
+        }
+        if (currentLine) {
+          ctx.fillText(currentLine, rightX, cursorY);
+          cursorY += lineHeightPx * 1.15;
+        }
+      }
+
+      // Pangram waterfall at bottom right
+      const wfY = Math.max(cursorY + 30, 740);
+      ctx.strokeStyle = isDark ? '#334155' : '#e2e8f0';
+      ctx.beginPath();
+      ctx.moveTo(rightX, wfY - 24);
+      ctx.lineTo(canvas.width - 64, wfY - 24);
+      ctx.stroke();
+
+      [18, 24, 32].forEach((sz, i) => {
+        ctx.fillStyle = isDark ? '#64748b' : '#94a3b8';
+        ctx.font = '11px monospace';
+        ctx.fillText(`${sz}px`, rightX, wfY + i * 44);
+
+        ctx.fillStyle = activeInk;
+        ctx.font = `${sz}px ${fontFam}`;
+        ctx.fillText('The quick brown fox jumps over the lazy dog.', rightX + 44, wfY + i * 44);
+      });
+
+      const dataUrl = canvas.toDataURL('image/png');
+      const link = document.createElement('a');
+      link.download = `${(metadata.familyName || 'MyHandwriting').replace(/\s+/g, '_')}_Character_Sheet.png`;
+      link.href = dataUrl;
+      link.click();
+    } finally {
+      setIsExportingSheetPng(false);
     }
   };
 
@@ -281,10 +645,24 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   const activePaper = PAPER_PRESETS.find((p) => p.id === paperTheme) || PAPER_PRESETS[0];
   const effectiveInkColor = paperTheme === 'dark' && inkColor === '#0f172a' ? '#f8fafc' : inkColor;
+  const highlightedChar = hoveredSheetChar || selectedSheetChar;
+
+  // Words from active paragraph that contain the currently inspected character
+  const matchingWordsInParagraph = useMemo(() => {
+    if (!highlightedChar) return [];
+    const rawWords = activeParagraphSpecimen.body
+      .replace(/[.,!?;:()"']/g, '')
+      .split(/\s+/)
+      .filter(Boolean);
+    const matches = Array.from(
+      new Set(rawWords.filter((w) => w.includes(highlightedChar)))
+    );
+    return matches.slice(0, 6);
+  }, [highlightedChar, activeParagraphSpecimen.body]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-150">
-      <div className="bg-white rounded-2xl max-w-4xl w-full border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+      <div className="bg-white rounded-2xl max-w-5xl w-full border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[93vh]">
         {/* Modal Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-white shrink-0">
           <div className="flex items-center gap-3">
@@ -296,27 +674,54 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 <h2 className="text-base font-bold text-slate-900 font-['Plus_Jakarta_Sans']">
                   Export & Verify Typeface
                 </h2>
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
-                  OpenType TTF
+                <span className="text-xs font-mono text-emerald-700 font-semibold">
+                  · OpenType TTF
                 </span>
               </div>
               <p className="text-xs text-slate-500 font-mono">
-                {metadata.familyName || 'MyHandwriting'} · {validGlyphsCount} Glyphs · {activeLigaturesList.length} Ligatures · {activeKernPairs.length} Kerning Pairs
+                {metadata.familyName || 'MyHandwriting'} · {validGlyphsCount} Active Glyphs · {activeLigaturesList.length} Ligatures · {activeKernPairs.length} Kerning Pairs
               </p>
             </div>
           </div>
 
-          <button
-            onClick={onClose}
-            className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-100 transition-colors"
-            title="Close [Esc]"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleDownloadCharacterSheetPng}
+              disabled={isExportingSheetPng}
+              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors disabled:opacity-50"
+              title="Download a high-resolution PNG specimen sheet with the Character Sheet thumbnails and Sample Paragraph"
+            >
+              <ImageIcon className="w-3.5 h-3.5 text-indigo-600" />
+              <span>{isExportingSheetPng ? 'Rendering Sheet...' : 'Save Specimen PNG'}</span>
+            </button>
+
+            <button
+              onClick={onClose}
+              className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-100 transition-colors"
+              title="Close [Esc]"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Modal Body */}
         <div className="p-6 overflow-y-auto space-y-6 flex-1">
+          {exportError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between text-xs text-rose-800">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{exportError}</span>
+              </div>
+              <button
+                onClick={() => setExportError(null)}
+                className="text-rose-600 hover:text-rose-900 font-semibold"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {/* Metadata Section */}
           <div className="bg-slate-50/70 border border-slate-200/80 rounded-xl p-4">
             <h3 className="text-xs font-semibold text-slate-900 uppercase font-mono tracking-wider mb-3 flex items-center gap-1.5">
@@ -372,10 +777,740 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </div>
 
           {/* ========================================================================= */}
-          {/* FONT PREVIEW & TYPOGRAPHIC VERIFICATION SECTION */}
+          {/* REAL-TIME CHARACTER SHEET & SAMPLE PARAGRAPH THUMBNAIL PREVIEW            */}
+          {/* ========================================================================= */}
+          <div className="border border-slate-200 rounded-2xl p-4 sm:p-5 bg-slate-50/60 shadow-xs space-y-4">
+            {/* Section Header */}
+            <div className="flex items-start sm:items-center justify-between flex-col sm:flex-row gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center shadow-2xs shrink-0">
+                  <LayoutGrid className="w-4 h-4 text-amber-400" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-sm font-bold text-slate-900 font-['Plus_Jakarta_Sans']">
+                      Real-Time Character Sheet & Sample Paragraph Preview
+                    </h3>
+                    <span className="text-xs font-mono text-slate-500">
+                      · {validGlyphsCount}/{ALL_STANDARD_CHARS.length} Standard Glyphs Active ({Math.round((validGlyphsCount / ALL_STANDARD_CHARS.length) * 100)}%)
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600">
+                    Inspect individual active glyph thumbnails alongside a live rendered sample paragraph in your generated font. Hover or click any character cell to highlight its occurrences in the paragraph.
+                  </p>
+                </div>
+              </div>
+
+              {/* View Layout Switcher: Split Specimen / Character Grid / Waterfall / Extract to Template */}
+              <div className="flex items-center gap-1 p-1 bg-slate-200/80 rounded-lg shrink-0 flex-wrap">
+                <button
+                  onClick={() => setSheetLayoutMode('split')}
+                  className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
+                    sheetLayoutMode === 'split'
+                      ? 'bg-white text-slate-900 shadow-xs font-semibold'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                  title="Side-by-side Character Sheet thumbnails and Sample Paragraph specimen"
+                >
+                  <Columns className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>Split Sheet</span>
+                </button>
+                <button
+                  onClick={() => setSheetLayoutMode('grid')}
+                  className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
+                    sheetLayoutMode === 'grid'
+                      ? 'bg-white text-slate-900 shadow-xs font-semibold'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                  title="Expanded Character Sheet thumbnail grid"
+                >
+                  <LayoutGrid className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Full Grid</span>
+                </button>
+                <button
+                  onClick={() => setSheetLayoutMode('waterfall')}
+                  className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
+                    sheetLayoutMode === 'waterfall'
+                      ? 'bg-white text-slate-900 shadow-xs font-semibold'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                  title="Multi-size paragraph waterfall specimen"
+                >
+                  <FileText className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Paragraph & Waterfall</span>
+                </button>
+                <button
+                  onClick={() => setSheetLayoutMode('template')}
+                  className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
+                    sheetLayoutMode === 'template'
+                      ? 'bg-white text-slate-900 shadow-xs font-semibold'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                  title="Extract characters and place them onto a printable/scannable 8×8 template sheet"
+                >
+                  <Grid className="w-3.5 h-3.5 text-violet-600" />
+                  <span>Extract to Template</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Filter & Thumbnail Display Controls Bar */}
+            <div className="flex items-center justify-between gap-2 flex-wrap bg-white p-2.5 rounded-xl border border-slate-200 text-xs">
+              {/* Category Filter Buttons */}
+              <div className="flex items-center gap-1 flex-wrap">
+                {(
+                  [
+                    { id: 'active', label: `Active (${validGlyphsCount})` },
+                    { id: 'all', label: `All (${ALL_STANDARD_CHARS.length})` },
+                    { id: 'uppercase', label: 'A–Z' },
+                    { id: 'lowercase', label: 'a–z' },
+                    { id: 'numerals', label: '0–9' },
+                    { id: 'punctuation', label: 'Punctuation' },
+                  ] as const
+                ).map((cat) => (
+                  <button
+                    key={cat.id}
+                    onClick={() => setSheetCategoryFilter(cat.id)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                      sheetCategoryFilter === cat.id
+                        ? 'bg-slate-900 text-white font-semibold'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Right: Thumbnail Render Mode & Paragraph Template Selector */}
+              <div className="flex items-center gap-2.5 flex-wrap">
+                {/* Thumbnail Render Mode: Compiled Font vs Vector Contour SVG */}
+                <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg border border-slate-200">
+                  <button
+                    onClick={() => setThumbnailRenderStyle('font')}
+                    className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                      thumbnailRenderStyle === 'font'
+                        ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                    title="Render thumbnails using the compiled OpenType TTF font face"
+                  >
+                    Compiled Font
+                  </button>
+                  <button
+                    onClick={() => setThumbnailRenderStyle('vector')}
+                    className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                      thumbnailRenderStyle === 'vector'
+                        ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                    title="Render thumbnails using direct SVG vector stroke contours and metric lines"
+                  >
+                    Vector Contours
+                  </button>
+                </div>
+
+                {/* Metric Guide Lines Toggle inside Thumbnails */}
+                <button
+                  onClick={() => setShowThumbGuidelines((prev) => !prev)}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                    showThumbGuidelines
+                      ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                      : 'bg-white text-slate-500 border-slate-200 hover:text-slate-800'
+                  }`}
+                  title="Toggle typographic baseline and x-height reference lines inside character thumbnails"
+                >
+                  <Ruler className="w-3 h-3" />
+                  <span>Guides</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Main Split / Grid / Waterfall / Template Specimen Workspace */}
+            {sheetLayoutMode === 'template' ? (
+              <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold text-slate-900">
+                        Extracted 8×8 Character Template Sheet
+                      </span>
+                      <span className="text-[11px] font-mono text-slate-500">
+                        · {Object.keys(extractedTemplateStrokesMap).length}/{TEMPLATE_CHARS.length} boxes populated
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Places extracted characters onto the 64-box A4 registration template with baseline, x-height, and cap-height guides.
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {/* Source selector: All Active vs Paragraph Chars Only */}
+                    <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg border border-slate-200 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setTemplateExtractSource('all-active')}
+                        className={`px-2 py-1 rounded font-medium transition-colors ${
+                          templateExtractSource === 'all-active'
+                            ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        All Active Glyphs
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTemplateExtractSource('paragraph-only')}
+                        className={`px-2 py-1 rounded font-medium transition-colors ${
+                          templateExtractSource === 'paragraph-only'
+                            ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Sample Paragraph Chars
+                      </button>
+                    </div>
+
+                    {/* Solid Ink vs Tracing Ghost */}
+                    <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg border border-slate-200 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setTemplateExtractRenderMode('solid')}
+                        className={`px-2 py-1 rounded font-medium transition-colors ${
+                          templateExtractRenderMode === 'solid'
+                            ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Solid Ink
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTemplateExtractRenderMode('ghost-trace')}
+                        className={`px-2 py-1 rounded font-medium transition-colors ${
+                          templateExtractRenderMode === 'ghost-trace'
+                            ? 'bg-white text-indigo-700 shadow-2xs font-semibold'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Tracing Guide
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleDownloadExtractedTemplateSheet}
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold shadow-2xs transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download Populated Template (.PNG)</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* 8x8 Populated Template Preview Grid */}
+                <div className="grid grid-cols-4 sm:grid-cols-8 gap-2 p-3 bg-slate-50 rounded-xl border border-slate-200 max-h-[340px] overflow-y-auto">
+                  {TEMPLATE_CHARS.map((char) => {
+                    const strokes = extractedTemplateStrokesMap[char];
+                    const hasStrokes = strokes && strokes.length > 0;
+                    return (
+                      <div
+                        key={char}
+                        className={`aspect-square rounded-lg border p-1.5 flex flex-col items-center justify-between relative overflow-hidden ${
+                          hasStrokes
+                            ? 'bg-white border-slate-300 shadow-2xs'
+                            : 'bg-white/50 border-dashed border-slate-200'
+                        }`}
+                      >
+                        <span
+                          className={`text-[9px] font-mono font-bold self-start z-10 ${
+                            hasStrokes ? 'text-slate-700' : 'text-slate-400'
+                          }`}
+                        >
+                          {char}
+                        </span>
+
+                        {showThumbGuidelines && (
+                          <div className="absolute inset-x-1 inset-y-0 pointer-events-none">
+                            <div
+                              className="w-full border-t border-dashed border-slate-200"
+                              style={{ position: 'absolute', top: '30%' }}
+                            />
+                            <div
+                              className="w-full border-t border-dotted border-indigo-200/80"
+                              style={{ position: 'absolute', top: '50%' }}
+                            />
+                            <div
+                              className="w-full border-t border-slate-300"
+                              style={{ position: 'absolute', top: '75%' }}
+                            />
+                          </div>
+                        )}
+
+                        <div className="w-full flex-1 flex items-center justify-center relative z-10 overflow-hidden">
+                          {hasStrokes ? (
+                            <svg viewBox="0 0 800 800" className="w-full h-full">
+                              <path
+                                d={strokesToSvgPath(strokes)}
+                                fill="none"
+                                stroke={
+                                  templateExtractRenderMode === 'ghost-trace'
+                                    ? 'rgba(99, 102, 241, 0.4)'
+                                    : '#0f172a'
+                                }
+                                strokeWidth="22"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              />
+                            </svg>
+                          ) : (
+                            <span className="text-base font-bold text-slate-200 select-none">
+                              {char}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+            <div
+              className={`grid gap-4 ${
+                sheetLayoutMode === 'split'
+                  ? 'grid-cols-1 lg:grid-cols-12'
+                  : 'grid-cols-1'
+              }`}
+            >
+              {/* LEFT / TOP PANEL: Character Sheet Thumbnail Matrix */}
+              {sheetLayoutMode !== 'waterfall' && (
+                <div
+                  className={`${
+                    sheetLayoutMode === 'split' ? 'lg:col-span-6' : 'col-span-1'
+                  } bg-white border border-slate-200 rounded-xl p-3.5 flex flex-col justify-between space-y-3`}
+                >
+                  <div className="flex items-center justify-between text-[11px] text-slate-500 border-b border-slate-100 pb-2">
+                    <span className="font-semibold text-slate-800 flex items-center gap-1.5">
+                      <span>Character Sheet Thumbnails</span>
+                      <span className="text-slate-400">·</span>
+                      <span className="font-mono text-slate-500">
+                        {filteredSheetChars.length} cells
+                      </span>
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      {highlightedChar
+                        ? `Inspecting '${highlightedChar}' (U+${highlightedChar
+                            .charCodeAt(0)
+                            .toString(16)
+                            .padStart(4, '0')
+                            .toUpperCase()})`
+                        : 'Hover or click a cell to highlight in paragraph'}
+                    </span>
+                  </div>
+
+                  {/* Thumbnail Grid */}
+                  <div
+                    className={`grid ${
+                      sheetLayoutMode === 'grid'
+                        ? 'grid-cols-6 sm:grid-cols-9 md:grid-cols-12'
+                        : 'grid-cols-5 sm:grid-cols-7'
+                    } gap-1.5 max-h-[320px] overflow-y-auto pr-1`}
+                  >
+                    {filteredSheetChars.map((ch) => {
+                      const glyphObj = glyphs[ch];
+                      const isDrawn = activeGlyphCharsSet.has(ch);
+                      const isSelected = selectedSheetChar === ch;
+                      const isHovered = hoveredSheetChar === ch;
+                      const isUsedInParagraph = activeParagraphSpecimen.body.includes(ch);
+                      const effectiveStrokes = isDrawn ? getEffectiveGlyphStrokes(ch) : [];
+                      const variantCount = glyphObj?.variants?.length || 0;
+
+                      return (
+                        <button
+                          key={ch}
+                          type="button"
+                          onClick={() =>
+                            setSelectedSheetChar((prev) => (prev === ch ? null : ch))
+                          }
+                          onMouseEnter={() => setHoveredSheetChar(ch)}
+                          onMouseLeave={() => setHoveredSheetChar(null)}
+                          className={`group relative aspect-square rounded-lg border flex flex-col items-center justify-center p-1 transition-all select-none overflow-hidden ${
+                            isSelected
+                              ? 'bg-indigo-50/90 border-indigo-600 ring-2 ring-indigo-500/30 shadow-xs'
+                              : isHovered
+                              ? 'bg-slate-50 border-indigo-400 shadow-2xs'
+                              : isDrawn
+                              ? 'bg-white border-slate-200/90 hover:border-slate-300'
+                              : 'bg-slate-50/60 border-dashed border-slate-200 opacity-55 hover:opacity-90'
+                          }`}
+                          title={
+                            isDrawn
+                              ? `Character '${ch}' · Width: ${glyphObj?.advanceWidth || 600}u${
+                                  variantCount > 0 ? ` · ${variantCount} alternates` : ''
+                                }${isUsedInParagraph ? ' · Appears in sample paragraph' : ''}`
+                              : `Character '${ch}' (Not drawn yet)`
+                          }
+                        >
+                          {/* Top-left character label */}
+                          <span
+                            className={`absolute top-1 left-1.5 text-[9px] font-mono leading-none ${
+                              isSelected || isHovered
+                                ? 'text-indigo-700 font-bold'
+                                : 'text-slate-400'
+                            }`}
+                          >
+                            {ch}
+                          </span>
+
+                          {/* Top-right indicator dot if present in sample paragraph */}
+                          {isDrawn && isUsedInParagraph && (
+                            <span
+                              className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-emerald-500"
+                              title="Appears in active sample paragraph"
+                            />
+                          )}
+
+                          {/* Typographic Reference Lines inside thumbnail */}
+                          {showThumbGuidelines && (
+                            <div className="absolute inset-x-1 inset-y-0 pointer-events-none">
+                              {/* Cap Height */}
+                              <div
+                                className="w-full border-t border-dashed border-slate-200/80"
+                                style={{ position: 'absolute', top: '30%' }}
+                              />
+                              {/* X-Height */}
+                              <div
+                                className="w-full border-t border-dotted border-indigo-200/70"
+                                style={{ position: 'absolute', top: '50%' }}
+                              />
+                              {/* Baseline */}
+                              <div
+                                className="w-full border-t border-indigo-300/60"
+                                style={{ position: 'absolute', top: '75%' }}
+                              />
+                            </div>
+                          )}
+
+                          {/* Glyph Thumbnail Content */}
+                          {isDrawn ? (
+                            thumbnailRenderStyle === 'vector' ? (
+                              <svg
+                                viewBox="0 0 800 800"
+                                className="w-full h-full relative z-10"
+                              >
+                                <path
+                                  d={strokesToContourSvgPath(
+                                    effectiveStrokes,
+                                    baseWidth,
+                                    tool,
+                                    pressureSensitivity
+                                  )}
+                                  fill={
+                                    isSelected || isHovered ? '#4338ca' : '#0f172a'
+                                  }
+                                />
+                              </svg>
+                            ) : (
+                              <span
+                                className="relative z-10 leading-none select-none"
+                                style={{
+                                  fontFamily: previewFontFamily
+                                    ? `"${previewFontFamily}", cursive, sans-serif`
+                                    : 'cursive, sans-serif',
+                                  fontSize: sheetLayoutMode === 'grid' ? '26px' : '28px',
+                                  color:
+                                    isSelected || isHovered ? '#4338ca' : '#0f172a',
+                                }}
+                              >
+                                {ch}
+                              </span>
+                            )
+                          ) : (
+                            <span className="text-sm font-sans text-slate-300 select-none">
+                              {ch}
+                            </span>
+                          )}
+
+                          {/* Bottom metric footer */}
+                          {isDrawn && (
+                            <span className="absolute bottom-0.5 right-1 text-[8px] font-mono text-slate-400 leading-none">
+                              {glyphObj?.advanceWidth || 600}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Selected / Hovered Character Inspection Bar */}
+                  {highlightedChar ? (
+                    <div className="p-2.5 bg-indigo-50/70 border border-indigo-200/80 rounded-lg flex items-center justify-between gap-2 flex-wrap text-xs">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-8 h-8 rounded-md bg-white border border-indigo-200 flex items-center justify-center shrink-0">
+                          <span
+                            style={{
+                              fontFamily: previewFontFamily
+                                ? `"${previewFontFamily}", cursive, sans-serif`
+                                : 'cursive, sans-serif',
+                              fontSize: '22px',
+                              color: '#312e81',
+                            }}
+                          >
+                            {highlightedChar}
+                          </span>
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                            <span>Glyph '{highlightedChar}'</span>
+                            <span className="text-slate-400">·</span>
+                            <span className="font-mono text-[11px] text-slate-600">
+                              {activeGlyphCharsSet.has(highlightedChar)
+                                ? `${glyphs[highlightedChar]?.strokes.length || 0} strokes · ${
+                                    glyphs[highlightedChar]?.advanceWidth || 600
+                                  }u`
+                                : 'Not drawn yet'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-600">
+                            {matchingWordsInParagraph.length > 0 ? (
+                              <span>
+                                In paragraph:{' '}
+                                <span
+                                  className="font-semibold text-indigo-900 ml-1"
+                                  style={{
+                                    fontFamily: previewFontFamily
+                                      ? `"${previewFontFamily}", cursive, sans-serif`
+                                      : 'cursive, sans-serif',
+                                    fontSize: '16px',
+                                  }}
+                                >
+                                  {matchingWordsInParagraph.join(', ')}
+                                </span>
+                              </span>
+                            ) : (
+                              <span>Not present in current sample paragraph</span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {onSelectCharForStudio && (
+                        <button
+                          type="button"
+                          onClick={() => onSelectCharForStudio(highlightedChar)}
+                          className="flex items-center gap-1 px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-md text-[11px] font-semibold transition-colors shrink-0"
+                          title={`Jump to GlyphStudio to edit '${highlightedChar}'`}
+                        >
+                          <PenTool className="w-3 h-3" />
+                          <span>Edit '{highlightedChar}' in Studio</span>
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
+                      <div className="flex items-center gap-3">
+                        <span className="flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />
+                          <span>Used in sample paragraph</span>
+                        </span>
+                        <span className="text-slate-300">·</span>
+                        <span>
+                          Paragraph Coverage: <strong className="text-slate-800">{paragraphCoverageStats.coveragePct}%</strong> ({paragraphCoverageStats.drawnCount}/{paragraphCoverageStats.totalUnique} unique chars)
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* RIGHT / BOTTOM PANEL: Sample Paragraph Thumbnail Specimen */}
+              {sheetLayoutMode !== 'grid' && (
+                <div
+                  className={`${
+                    sheetLayoutMode === 'split' ? 'lg:col-span-6' : 'col-span-1'
+                  } rounded-xl border-2 ${activePaper.border} p-4 sm:p-5 flex flex-col justify-between transition-all shadow-inner`}
+                  style={{
+                    backgroundColor: activePaper.bg,
+                    ...activePaper.style,
+                  }}
+                >
+                  {/* Top Bar: Template Selector & Paragraph Size */}
+                  <div className="space-y-2.5 pb-3 mb-3 border-b border-slate-300/40">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1 flex-wrap">
+                        {PARAGRAPH_SPECIMEN_TEMPLATES.map((tpl) => (
+                          <button
+                            key={tpl.id}
+                            type="button"
+                            onClick={() => setSelectedParagraphTemplate(tpl.id)}
+                            className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-colors ${
+                              selectedParagraphTemplate === tpl.id
+                                ? 'bg-slate-900 text-white'
+                                : paperTheme === 'dark'
+                                ? 'text-slate-300 hover:bg-slate-800'
+                                : 'text-slate-600 hover:bg-slate-200/70'
+                            }`}
+                          >
+                            {tpl.label}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => setSelectedParagraphTemplate('custom')}
+                          className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-colors ${
+                            selectedParagraphTemplate === 'custom'
+                              ? 'bg-indigo-600 text-white'
+                              : paperTheme === 'dark'
+                              ? 'text-slate-300 hover:bg-slate-800'
+                              : 'text-slate-600 hover:bg-slate-200/70'
+                          }`}
+                        >
+                          Live Input Text
+                        </button>
+                      </div>
+
+                      {/* Paragraph Font Size & Leading Controls */}
+                      <div className="flex items-center gap-3 text-[10px] font-mono text-slate-500">
+                        <div className="flex items-center gap-1.5">
+                          <span>Size: {paragraphFontSize}px</span>
+                          <input
+                            type="range"
+                            min="16"
+                            max="42"
+                            step="2"
+                            value={paragraphFontSize}
+                            onChange={(e) => setParagraphFontSize(Number(e.target.value))}
+                            className="w-14 accent-slate-900 cursor-pointer"
+                            title="Adjust sample paragraph font size"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <span>Leading: {paragraphLineHeight.toFixed(2)}</span>
+                          <input
+                            type="range"
+                            min="1.15"
+                            max="2.1"
+                            step="0.05"
+                            value={paragraphLineHeight}
+                            onChange={(e) => setParagraphLineHeight(Number(e.target.value))}
+                            className="w-12 accent-slate-900 cursor-pointer"
+                            title="Adjust sample paragraph line-height (leading)"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Specimen Kicker */}
+                    <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">
+                      <span
+                        className={
+                          paperTheme === 'dark'
+                            ? 'text-slate-300 font-semibold'
+                            : 'text-slate-700 font-semibold'
+                        }
+                      >
+                        {activeParagraphSpecimen.title}
+                      </span>
+                      <span>
+                        {paragraphCoverageStats.drawnCount}/{paragraphCoverageStats.totalUnique} unique chars active
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Rendered Sample Paragraph in Generated Font with Character Highlight Sync */}
+                  <div
+                    className="my-auto py-1 whitespace-pre-wrap break-words transition-all"
+                    style={{
+                      fontFamily: previewFontFamily
+                        ? `"${previewFontFamily}", cursive, sans-serif`
+                        : 'cursive, sans-serif',
+                      fontSize: `${paragraphFontSize}px`,
+                      lineHeight: paragraphLineHeight,
+                      color: effectiveInkColor,
+                      letterSpacing: `${letterSpacing}px`,
+                      fontFeatureSettings: `${
+                        enableLigatures ? '"liga" 1, "calt" 1' : '"liga" 0, "calt" 0'
+                      }, ${enableKerning ? '"kern" 1' : '"kern" 0'}`,
+                      fontKerning: enableKerning ? 'normal' : 'none',
+                    }}
+                  >
+                    {highlightedChar
+                      ? activeParagraphSpecimen.body.split('').map((ch, idx) => {
+                          const isMatch = ch === highlightedChar;
+                          return (
+                            <span
+                              key={idx}
+                              className={
+                                isMatch
+                                  ? 'bg-amber-300/80 text-slate-950 rounded px-0.5 ring-1 ring-amber-500'
+                                  : undefined
+                              }
+                            >
+                              {ch}
+                            </span>
+                          );
+                        })
+                      : activeParagraphSpecimen.body}
+                  </div>
+
+                  {/* Optional Multi-Size Waterfall when in 'waterfall' mode */}
+                  {sheetLayoutMode === 'waterfall' && (
+                    <div className="mt-4 pt-3 border-t border-slate-300/40 space-y-2">
+                      <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                        Type Scale Waterfall Specimen
+                      </div>
+                      {[16, 22, 30, 40].map((scaleSize) => (
+                        <div key={scaleSize} className="flex items-baseline gap-3">
+                          <span className="text-[10px] font-mono text-slate-400 w-8 shrink-0">
+                            {scaleSize}px
+                          </span>
+                          <p
+                            className="truncate"
+                            style={{
+                              fontFamily: previewFontFamily
+                                ? `"${previewFontFamily}", cursive, sans-serif`
+                                : 'cursive, sans-serif',
+                              fontSize: `${scaleSize}px`,
+                              color: effectiveInkColor,
+                              lineHeight: 1.35,
+                            }}
+                          >
+                            The quick brown fox jumps over the lazy dog.
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Paragraph Specimen Footer Diagnostics */}
+                  <div className="mt-4 pt-2.5 border-t border-slate-300/40 flex items-center justify-between gap-2 flex-wrap text-[10px] font-mono text-slate-500">
+                    <div className="flex items-center gap-2">
+                      <span>{metadata.familyName || 'MyHandwriting'}</span>
+                      <span>·</span>
+                      <span>{validGlyphsCount} active glyphs rendered</span>
+                    </div>
+
+                    {paragraphCoverageStats.missingChars.length > 0 ? (
+                      <span className="text-amber-700">
+                        Missing in paragraph: {paragraphCoverageStats.missingChars.slice(0, 6).join(' ')}
+                      </span>
+                    ) : (
+                      <span className="text-emerald-700 font-semibold">
+                        100% of paragraph characters drawn
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+            )}
+          </div>
+
+          {/* ========================================================================= */}
+          {/* INTERACTIVE TYPE TESTER & OPENTYPE VERIFICATION SECTION                   */}
           {/* ========================================================================= */}
           <div className="border border-indigo-200/80 rounded-2xl p-4 sm:p-5 bg-gradient-to-b from-indigo-50/40 via-white to-slate-50/50 shadow-xs space-y-4">
-            {/* Header with Title and Verification Badges */}
+            {/* Header with Title and Verification Status */}
             <div className="flex items-center justify-between flex-wrap gap-2">
               <div className="flex items-center gap-2">
                 <div className="w-7 h-7 rounded-lg bg-indigo-600 text-white flex items-center justify-center shadow-2xs">
@@ -384,7 +1519,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 <div>
                   <div className="flex items-center gap-2">
                     <h3 className="text-sm font-bold text-indigo-950 font-['Plus_Jakarta_Sans']">
-                      Live Font Preview & Typographic Verification
+                      Interactive Type Tester & Ligature / Kerning Verification
                     </h3>
                     {isCompilingFont ? (
                       <span className="flex items-center gap-1 text-[11px] text-amber-600 font-mono animate-pulse">
@@ -404,7 +1539,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     )}
                   </div>
                   <p className="text-[11px] text-slate-600">
-                    Verify that custom ligatures merge seamlessly and kerning pairs balance letter spacing before downloading.
+                    Type custom sentences below to test OpenType GSUB ligatures and GPOS kerning pairs before downloading.
                   </p>
                 </div>
               </div>
@@ -556,12 +1691,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   </span>
                 </div>
 
-                {/* Paper Theme Pills */}
+                {/* Paper Theme Selector */}
                 <div className="flex items-center gap-1 bg-white p-0.5 rounded-lg border border-slate-200">
                   {PAPER_PRESETS.map((p) => (
                     <button
                       key={p.id}
-                      onClick={() => setPaperTheme(p.id as any)}
+                      onClick={() => setPaperTheme(p.id as 'ivory' | 'white' | 'lined' | 'dark')}
                       className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-all ${
                         paperTheme === p.id
                           ? 'bg-slate-900 text-white shadow-2xs font-semibold'
@@ -593,7 +1728,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </div>
             </div>
 
-            {/* Quick-Insert Ligature & Kerning Chips */}
+            {/* Quick-Insert Ligature & Kerning Buttons */}
             {(activeLigaturesList.length > 0 || activeKernPairs.length > 0) && (
               <div className="p-2.5 bg-indigo-50/50 rounded-xl border border-indigo-100 text-xs space-y-1.5">
                 {activeLigaturesList.length > 0 && (
@@ -655,14 +1790,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
             {/* Live Interactive Specimen Display Canvas / Textarea */}
             <div
-              className={`relative rounded-xl border-2 ${activePaper.border} p-5 transition-all shadow-inner overflow-hidden min-h-[160px]`}
+              className={`relative rounded-xl border-2 ${activePaper.border} p-5 transition-all shadow-inner overflow-hidden min-h-[150px]`}
               style={{
                 backgroundColor: activePaper.bg,
                 ...activePaper.style,
               }}
             >
               {/* Status Header inside preview paper */}
-              <div className="flex items-center justify-between text-[10px] font-mono pb-3 border-b border-slate-300/40 mb-3 select-none">
+              <div className="flex items-center justify-between text-[10px] font-mono pb-3 border-b border-slate-300/40 mb-3 select-none flex-wrap gap-2">
                 <div className="flex items-center gap-2">
                   <span className="font-bold text-slate-800">
                     {metadata.familyName || 'MyHandwriting'}
@@ -675,22 +1810,25 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
                 <div className="flex items-center gap-2">
                   {detectedLigatures.length > 0 && (
-                    <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 font-semibold">
-                      {detectedLigatures.length} Ligatures Verified
+                    <span className="text-emerald-700 font-semibold">
+                      {detectedLigatures.length} Ligatures Active
                     </span>
                   )}
+                  {detectedLigatures.length > 0 && detectedKerningPairs.length > 0 && (
+                    <span className="text-slate-300">·</span>
+                  )}
                   {detectedKerningPairs.length > 0 && (
-                    <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-300 font-semibold">
+                    <span className="text-blue-700 font-semibold">
                       {detectedKerningPairs.length} Kerning Pairs Active
                     </span>
                   )}
                   {!enableLigatures && (
-                    <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300">
+                    <span className="text-amber-700">
                       Ligatures Disabled (Comparison Mode)
                     </span>
                   )}
                   {!enableKerning && (
-                    <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300">
+                    <span className="text-amber-700">
                       Kerning Disabled (Natural Spacing)
                     </span>
                   )}
@@ -704,7 +1842,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   setSampleText(e.target.value);
                   setActivePreset('sample');
                 }}
-                rows={4}
+                rows={3}
                 placeholder="Type anything to test ligatures, kerning, and letterforms..."
                 style={{
                   fontFamily: previewFontFamily
@@ -723,7 +1861,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               />
 
               {/* Informative bottom footer inside paper */}
-              <div className="mt-4 pt-2 border-t border-slate-300/30 flex items-center justify-between text-[10px] text-slate-500 font-mono select-none">
+              <div className="mt-3 pt-2 border-t border-slate-300/30 flex items-center justify-between text-[10px] text-slate-500 font-mono select-none">
                 <span className="flex items-center gap-1">
                   <Sparkles className="w-3 h-3 text-amber-500" />
                   Direct browser OpenType engine rendering
@@ -733,16 +1871,36 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
           </div>
 
-          {/* Primary Action Button */}
+          {/* Primary Action Buttons */}
           <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
-            <button
-              onClick={handleDownloadTTF}
-              disabled={isExporting}
-              className="w-full flex items-center justify-center gap-2 py-3 px-4 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-sm font-semibold transition-all shadow-md active:scale-[0.99] disabled:opacity-50"
-            >
-              <Download className="w-4 h-4 text-emerald-400" />
-              <span>Download TrueType Font (.TTF)</span>
-            </button>
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+              <button
+                onClick={handleDownloadTTF}
+                disabled={isExporting}
+                className="flex-1 flex items-center justify-center gap-2 py-3 px-4 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-sm font-semibold transition-all shadow-md active:scale-[0.99] disabled:opacity-50"
+              >
+                <Download className="w-4 h-4 text-emerald-400" />
+                <span>Download TrueType Font (.TTF)</span>
+              </button>
+
+              <button
+                onClick={handleDownloadCharacterSheetPng}
+                disabled={isExportingSheetPng}
+                className="flex items-center justify-center gap-2 py-3 px-4 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-lg text-sm font-semibold transition-all shadow-2xs active:scale-[0.99] disabled:opacity-50"
+              >
+                <ImageIcon className="w-4 h-4 text-indigo-600" />
+                <span>Download Character Sheet (.PNG)</span>
+              </button>
+
+              <button
+                onClick={handleDownloadExtractedTemplateSheet}
+                className="flex items-center justify-center gap-2 py-3 px-4 bg-white hover:bg-indigo-50 text-indigo-800 border border-indigo-200 rounded-lg text-sm font-semibold transition-all shadow-2xs active:scale-[0.99]"
+                title="Extract active characters and place them onto a printable/scannable 8×8 template sheet"
+              >
+                <Grid className="w-4 h-4 text-indigo-600" />
+                <span>Extract Chars to Template (.PNG)</span>
+              </button>
+            </div>
             <p className="text-[11px] text-center text-slate-500">
               Compatible with Microsoft Word, Apple Pages, Adobe Creative Cloud, Canva, Figma, and all standard typography applications.
             </p>

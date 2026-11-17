@@ -304,6 +304,9 @@ export interface PressureOverlayOptions {
   thicknessScale?: number; // 0.8 to 2.5x magnification for visual balance inspection
   renderThicknessEnvelopes?: boolean;
   liveCursorPt?: { x: number; y: number; pressure?: number } | null;
+  isActivelyDrawing?: boolean;
+  showCanvasLegend?: boolean;
+  showMinMaxCallouts?: boolean;
 }
 
 /**
@@ -324,232 +327,312 @@ export function renderPressureHeatmapLayer(
     alpha = 0.88,
     showSwellCalipers = true,
     showTremorWarnings = true,
+    showCanvasLegend = true,
+    showMinMaxCallouts = true,
+    isActivelyDrawing = false,
   } = options;
 
-  if (!strokes || strokes.length === 0) return;
+  const hasStrokes = Boolean(strokes && strokes.length > 0);
+  const tScale = options.thicknessScale ?? 1.25;
 
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  // 1. Subtle outline halo so light (low pressure) areas stay legible against ivory paper
-  if (showUnderlineHalo) {
-    for (const stroke of strokes) {
-      if (stroke.length < 2) continue;
+  let minPt: { x: number; y: number; pressure: number } | null = null;
+  let maxPt: { x: number; y: number; pressure: number } | null = null;
+
+  if (hasStrokes) {
+    // 1. Subtle outline halo so light (low pressure) areas stay legible against ivory paper
+    if (showUnderlineHalo) {
+      for (const stroke of strokes) {
+        if (stroke.length < 2) continue;
+        for (let i = 1; i < stroke.length; i++) {
+          const p0 = stroke[i - 1];
+          const p1 = stroke[i];
+          const avgP = ((p0.pressure ?? 1) + (p1.pressure ?? 1)) / 2;
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          ctx.lineTo(p1.x, p1.y);
+          ctx.strokeStyle = 'rgba(15, 23, 42, 0.18)';
+          ctx.lineWidth = Math.max(5, baseWidth * avgP * 1.05 + 3.5);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // 2. Soft glowing ambient under-layer
+    if (showGlow) {
+      for (const stroke of strokes) {
+        if (stroke.length < 2) continue;
+        for (let i = 1; i < stroke.length; i++) {
+          const p0 = stroke[i - 1];
+          const p1 = stroke[i];
+          const avgP = ((p0.pressure ?? 1) + (p1.pressure ?? 1)) / 2;
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          ctx.lineTo(p1.x, p1.y);
+          ctx.strokeStyle = getPressureHeatmapColor(avgP, 0.22, palette);
+          ctx.lineWidth = Math.max(10, baseWidth * avgP * 1.5);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // 3. Smooth continuous gradient stroke segments with dynamic varying thicknesses
+    for (let sIdx = 0; sIdx < strokes.length; sIdx++) {
+      const stroke = strokes[sIdx];
+      if (!stroke || stroke.length === 0) continue;
+
+      for (const pt of stroke) {
+        const pVal = pt.pressure ?? 1.0;
+        if (!minPt || pVal < minPt.pressure) {
+          minPt = { x: pt.x, y: pt.y, pressure: pVal };
+        }
+        if (!maxPt || pVal > maxPt.pressure) {
+          maxPt = { x: pt.x, y: pt.y, pressure: pVal };
+        }
+      }
+
+      if (stroke.length === 1) {
+        const pt = stroke[0];
+        const p = pt.pressure ?? 1.0;
+        const r = Math.max(3, (baseWidth * p * tScale) / 2);
+        ctx.fillStyle = getPressureHeatmapColor(p, alpha, palette);
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+        ctx.fill();
+        continue;
+      }
+
+      const isActiveStroke = isActivelyDrawing && sIdx === strokes.length - 1;
+
       for (let i = 1; i < stroke.length; i++) {
         const p0 = stroke[i - 1];
         const p1 = stroke[i];
-        const avgP = ((p0.pressure ?? 1) + (p1.pressure ?? 1)) / 2;
+        const p0Val = p0.pressure ?? 1.0;
+        const p1Val = p1.pressure ?? 1.0;
+        const w0 = Math.max(3, baseWidth * p0Val * tScale);
+        const w1 = Math.max(3, baseWidth * p1Val * tScale);
+
+        const dx = p1.x - p0.x;
+        const dy = p1.y - p0.y;
+        const len = Math.hypot(dx, dy) || 1;
+        const nx = -dy / len;
+        const ny = dx / len;
+
+        const grad = ctx.createLinearGradient(p0.x, p0.y, p1.x, p1.y);
+        grad.addColorStop(0, getPressureHeatmapColor(p0Val, alpha, palette));
+        grad.addColorStop(1, getPressureHeatmapColor(p1Val, alpha, palette));
+
+        // Draw tapered variable-thickness polygon connecting p0 to p1
+        ctx.fillStyle = grad;
         ctx.beginPath();
-        ctx.moveTo(p0.x, p0.y);
-        ctx.lineTo(p1.x, p1.y);
-        ctx.strokeStyle = 'rgba(15, 23, 42, 0.18)';
-        ctx.lineWidth = Math.max(5, baseWidth * avgP * 1.05 + 3.5);
-        ctx.stroke();
-      }
-    }
-  }
-
-  // 2. Soft glowing ambient under-layer
-  if (showGlow) {
-    for (const stroke of strokes) {
-      if (stroke.length < 2) continue;
-      for (let i = 1; i < stroke.length; i++) {
-        const p0 = stroke[i - 1];
-        const p1 = stroke[i];
-        const avgP = ((p0.pressure ?? 1) + (p1.pressure ?? 1)) / 2;
-        ctx.beginPath();
-        ctx.moveTo(p0.x, p0.y);
-        ctx.lineTo(p1.x, p1.y);
-        ctx.strokeStyle = getPressureHeatmapColor(avgP, 0.22, palette);
-        ctx.lineWidth = Math.max(10, baseWidth * avgP * 1.5);
-        ctx.stroke();
-      }
-    }
-  }
-
-  const tScale = options.thicknessScale ?? 1.25;
-
-  // 3. Smooth continuous gradient stroke segments with dynamic varying thicknesses
-  for (const stroke of strokes) {
-    if (!stroke || stroke.length === 0) continue;
-
-    if (stroke.length === 1) {
-      const pt = stroke[0];
-      const p = pt.pressure ?? 1.0;
-      const r = Math.max(3, (baseWidth * p * tScale) / 2);
-      ctx.fillStyle = getPressureHeatmapColor(p, alpha, palette);
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
-      ctx.fill();
-      continue;
-    }
-
-    for (let i = 1; i < stroke.length; i++) {
-      const p0 = stroke[i - 1];
-      const p1 = stroke[i];
-      const p0Val = p0.pressure ?? 1.0;
-      const p1Val = p1.pressure ?? 1.0;
-      const w0 = Math.max(3, baseWidth * p0Val * tScale);
-      const w1 = Math.max(3, baseWidth * p1Val * tScale);
-
-      const dx = p1.x - p0.x;
-      const dy = p1.y - p0.y;
-      const len = Math.hypot(dx, dy) || 1;
-      const nx = -dy / len;
-      const ny = dx / len;
-
-      const grad = ctx.createLinearGradient(p0.x, p0.y, p1.x, p1.y);
-      grad.addColorStop(0, getPressureHeatmapColor(p0Val, alpha, palette));
-      grad.addColorStop(1, getPressureHeatmapColor(p1Val, alpha, palette));
-
-      // Draw tapered variable-thickness polygon connecting p0 to p1
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.moveTo(p0.x + nx * (w0 / 2), p0.y + ny * (w0 / 2));
-      ctx.lineTo(p1.x + nx * (w1 / 2), p1.y + ny * (w1 / 2));
-      ctx.lineTo(p1.x - nx * (w1 / 2), p1.y - ny * (w1 / 2));
-      ctx.lineTo(p0.x - nx * (w0 / 2), p0.y - ny * (w0 / 2));
-      ctx.closePath();
-      ctx.fill();
-
-      // Rounded joint caps to ensure continuous seamless curve envelope
-      ctx.beginPath();
-      ctx.arc(p0.x, p0.y, w0 / 2, 0, Math.PI * 2);
-      ctx.fill();
-
-      if (i === stroke.length - 1) {
-        ctx.beginPath();
-        ctx.arc(p1.x, p1.y, w1 / 2, 0, Math.PI * 2);
+        ctx.moveTo(p0.x + nx * (w0 / 2), p0.y + ny * (w0 / 2));
+        ctx.lineTo(p1.x + nx * (w1 / 2), p1.y + ny * (w1 / 2));
+        ctx.lineTo(p1.x - nx * (w1 / 2), p1.y - ny * (w1 / 2));
+        ctx.lineTo(p0.x - nx * (w0 / 2), p0.y - ny * (w0 / 2));
+        ctx.closePath();
         ctx.fill();
+
+        // If actively drawing this stroke, add a crisp outer contour highlight
+        if (isActiveStroke) {
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+        }
+
+        // Rounded joint caps to ensure continuous seamless curve envelope
+        ctx.beginPath();
+        ctx.arc(p0.x, p0.y, w0 / 2, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (i === stroke.length - 1) {
+          ctx.beginPath();
+          ctx.arc(p1.x, p1.y, w1 / 2, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
     }
-  }
 
-  // 4. Pressure caliper beads and numerical percentage badges
-  if (showNumericBadges) {
-    ctx.font = 'bold 9px monospace';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
+    // 4. Pressure caliper beads and numerical percentage badges
+    if (showNumericBadges) {
+      ctx.font = 'bold 9px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
 
-    for (const stroke of strokes) {
-      if (stroke.length < 2) continue;
+      for (const stroke of strokes) {
+        if (stroke.length < 2) continue;
 
-      // Sample along the stroke at regular intervals
-      const step = Math.max(5, Math.floor(stroke.length / 5));
-      for (let i = 0; i < stroke.length; i += step) {
-        const pt = stroke[i];
-        const p = pt.pressure ?? 1.0;
-        const color = getPressureHeatmapColor(p, 1.0, palette);
-        const isLowPressure = p < 0.45;
+        // Sample along the stroke at regular intervals
+        const step = Math.max(5, Math.floor(stroke.length / 5));
+        for (let i = 0; i < stroke.length; i += step) {
+          const pt = stroke[i];
+          const p = pt.pressure ?? 1.0;
+          const color = getPressureHeatmapColor(p, 1.0, palette);
+          const isLowPressure = p < 0.45;
 
-        // Bead circle
-        ctx.fillStyle = isLowPressure ? '#ffffff' : color;
-        ctx.strokeStyle = isLowPressure ? color : '#ffffff';
-        ctx.lineWidth = 1.8;
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
+          // Bead circle
+          ctx.fillStyle = isLowPressure ? '#ffffff' : color;
+          ctx.strokeStyle = isLowPressure ? color : '#ffffff';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
 
-        // Numeric pill badge
-        const label = `${Math.round(p * 100)}%`;
-        const metrics = ctx.measureText(label);
-        const badgeW = metrics.width + 7;
-        const badgeH = 14;
-        const badgeX = pt.x + 8;
-        const badgeY = pt.y - 8;
+          // Numeric pill badge
+          const label = `${Math.round(p * 100)}%`;
+          const metrics = ctx.measureText(label);
+          const badgeW = metrics.width + 7;
+          const badgeH = 14;
+          const badgeX = pt.x + 8;
+          const badgeY = pt.y - 8;
 
-        // Background box
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.roundRect(badgeX - 2, badgeY - 7, badgeW, badgeH, 3);
-        ctx.fill();
-        ctx.stroke();
+          // Background box
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(badgeX - 2, badgeY - 7, badgeW, badgeH, 3);
+          ctx.fill();
+          ctx.stroke();
 
-        // Value text
-        ctx.fillStyle = isLowPressure ? '#93c5fd' : '#ffffff';
-        ctx.fillText(label, badgeX + badgeW / 2 - 2, badgeY);
+          // Value text
+          ctx.fillStyle = isLowPressure ? '#93c5fd' : '#ffffff';
+          ctx.fillText(label, badgeX + badgeW / 2 - 2, badgeY);
+        }
       }
     }
-  }
 
-  // 5. Downstroke Max Swell Calipers (identifies peak pressure locations to refine downstroke consistency across stems)
-  if (showSwellCalipers) {
-    for (const stroke of strokes) {
-      if (stroke.length < 5) continue;
-      for (let i = 2; i < stroke.length - 2; i++) {
-        const pt = stroke[i];
-        const p = pt.pressure ?? 1.0;
-        if (p >= 0.85) {
-          const pPrev = stroke[i - 1].pressure ?? 1.0;
-          const pNext = stroke[i + 1].pressure ?? 1.0;
-          if (p >= pPrev && p >= pNext) {
-            const pPrev2 = stroke[i - 2].pressure ?? 1.0;
-            const pNext2 = stroke[i + 2].pressure ?? 1.0;
-            if (p >= pPrev2 && p >= pNext2) {
-              const dx = stroke[i + 1].x - stroke[i - 1].x;
-              const dy = stroke[i + 1].y - stroke[i - 1].y;
-              const len = Math.hypot(dx, dy) || 1;
-              const nx = -dy / len;
-              const ny = dx / len;
-              const caliperLen = Math.max(7, (baseWidth * p) / 2 + 4);
+    // 5. Downstroke Max Swell Calipers (identifies peak pressure locations to refine downstroke consistency across stems)
+    if (showSwellCalipers) {
+      for (const stroke of strokes) {
+        if (stroke.length < 5) continue;
+        for (let i = 2; i < stroke.length - 2; i++) {
+          const pt = stroke[i];
+          const p = pt.pressure ?? 1.0;
+          if (p >= 0.85) {
+            const pPrev = stroke[i - 1].pressure ?? 1.0;
+            const pNext = stroke[i + 1].pressure ?? 1.0;
+            if (p >= pPrev && p >= pNext) {
+              const pPrev2 = stroke[i - 2].pressure ?? 1.0;
+              const pNext2 = stroke[i + 2].pressure ?? 1.0;
+              if (p >= pPrev2 && p >= pNext2) {
+                const dx = stroke[i + 1].x - stroke[i - 1].x;
+                const dy = stroke[i + 1].y - stroke[i - 1].y;
+                const len = Math.hypot(dx, dy) || 1;
+                const nx = -dy / len;
+                const ny = dx / len;
+                const caliperLen = Math.max(7, (baseWidth * p) / 2 + 4);
 
-              // Transverse caliper line
-              ctx.strokeStyle = '#f59e0b'; // Amber 500
-              ctx.lineWidth = 1.8;
-              ctx.beginPath();
-              ctx.moveTo(pt.x - nx * caliperLen, pt.y - ny * caliperLen);
-              ctx.lineTo(pt.x + nx * caliperLen, pt.y + ny * caliperLen);
-              ctx.stroke();
+                // Transverse caliper line
+                ctx.strokeStyle = '#f59e0b'; // Amber 500
+                ctx.lineWidth = 1.8;
+                ctx.beginPath();
+                ctx.moveTo(pt.x - nx * caliperLen, pt.y - ny * caliperLen);
+                ctx.lineTo(pt.x + nx * caliperLen, pt.y + ny * caliperLen);
+                ctx.stroke();
 
-              // Center diamond
-              ctx.fillStyle = '#d97706';
-              ctx.beginPath();
-              ctx.moveTo(pt.x, pt.y - 3.5);
-              ctx.lineTo(pt.x + 3.5, pt.y);
-              ctx.lineTo(pt.x, pt.y + 3.5);
-              ctx.lineTo(pt.x - 3.5, pt.y);
-              ctx.closePath();
-              ctx.fill();
+                // Center diamond
+                ctx.fillStyle = '#d97706';
+                ctx.beginPath();
+                ctx.moveTo(pt.x, pt.y - 3.5);
+                ctx.lineTo(pt.x + 3.5, pt.y);
+                ctx.lineTo(pt.x, pt.y + 3.5);
+                ctx.lineTo(pt.x - 3.5, pt.y);
+                ctx.closePath();
+                ctx.fill();
+              }
             }
           }
         }
       }
     }
-  }
 
-  // 6. Tremor / Abrupt Pressure Jump Markers
-  if (showTremorWarnings) {
-    for (const stroke of strokes) {
-      if (stroke.length < 2) continue;
-      for (let i = 1; i < stroke.length; i++) {
-        const pt = stroke[i];
-        const prevPt = stroke[i - 1];
-        const p = pt.pressure ?? 1.0;
-        const prevP = prevPt.pressure ?? 1.0;
-        if (Math.abs(p - prevP) > 0.42) {
-          // Sharp jump indicator
-          ctx.strokeStyle = '#ef4444';
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([2, 2]);
-          ctx.beginPath();
-          ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.setLineDash([]);
+    // 6. Tremor / Abrupt Pressure Jump Markers
+    if (showTremorWarnings) {
+      for (const stroke of strokes) {
+        if (stroke.length < 2) continue;
+        for (let i = 1; i < stroke.length; i++) {
+          const pt = stroke[i];
+          const prevPt = stroke[i - 1];
+          const p = pt.pressure ?? 1.0;
+          const prevP = prevPt.pressure ?? 1.0;
+          if (Math.abs(p - prevP) > 0.42) {
+            // Sharp jump indicator
+            ctx.strokeStyle = '#ef4444';
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([2, 2]);
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.setLineDash([]);
 
-          ctx.fillStyle = '#ef4444';
-          ctx.beginPath();
-          ctx.arc(pt.x, pt.y, 2, 0, Math.PI * 2);
-          ctx.fill();
+            ctx.fillStyle = '#ef4444';
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, 2, 0, Math.PI * 2);
+            ctx.fill();
+          }
         }
       }
     }
+
+    // 6b. Peak Thickest (MAX) & Thinnest Hairline (MIN) Callout Badges
+    if (showMinMaxCallouts && minPt && maxPt && Math.abs(maxPt.pressure - minPt.pressure) >= 0.08) {
+      ctx.save();
+      ctx.font = 'bold 9px "JetBrains Mono", monospace';
+      ctx.textBaseline = 'middle';
+
+      // MAX Pressure Callout
+      const maxThick = Math.round(baseWidth * maxPt.pressure * 10) / 10;
+      const maxText = `MAX ${maxThick}px (${Math.round(maxPt.pressure * 100)}%)`;
+      const maxW = ctx.measureText(maxText).width + 10;
+      const maxBx = Math.min(780 - maxW, Math.max(16, maxPt.x - maxW / 2));
+      const maxBy = Math.max(24, maxPt.y - 22);
+
+      ctx.strokeStyle = '#f43f5e';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(maxPt.x, maxPt.y, 7, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(136, 19, 55, 0.92)';
+      ctx.beginPath();
+      ctx.roundRect(maxBx, maxBy - 8, maxW, 16, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#ffe4e6';
+      ctx.textAlign = 'center';
+      ctx.fillText(maxText, maxBx + maxW / 2, maxBy);
+
+      // MIN Pressure Callout
+      const minThick = Math.round(baseWidth * minPt.pressure * 10) / 10;
+      const minText = `MIN ${minThick}px (${Math.round(minPt.pressure * 100)}%)`;
+      const minW = ctx.measureText(minText).width + 10;
+      const minBx = Math.min(780 - minW, Math.max(16, minPt.x - minW / 2));
+      const minBy = Math.min(765, minPt.y + 22);
+
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(minPt.x, minPt.y, 6, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(12, 74, 110, 0.92)';
+      ctx.beginPath();
+      ctx.roundRect(minBx, minBy - 8, minW, 16, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#e0f2fe';
+      ctx.textAlign = 'center';
+      ctx.fillText(minText, minBx + minW / 2, minBy);
+
+      ctx.restore();
+    }
   }
 
-  // 7. Live Cursor Line-Weight Reticle & Dynamic Readout
+  // 7. Live Cursor Line-Weight Reticle & Dynamic Readout (renders even on empty canvas)
   if (options.liveCursorPt) {
     const curPt = options.liveCursorPt;
     const curP = curPt.pressure ?? 1.0;
@@ -559,16 +642,16 @@ export function renderPressureHeatmapLayer(
 
     // Dynamic width circle around cursor
     ctx.strokeStyle = curColor;
-    ctx.lineWidth = 2.0;
-    ctx.setLineDash([3, 2]);
+    ctx.lineWidth = isActivelyDrawing ? 2.5 : 2.0;
+    ctx.setLineDash(isActivelyDrawing ? [] : [3, 2]);
     ctx.beginPath();
     ctx.arc(curPt.x, curPt.y, Math.max(4, curRadius), 0, Math.PI * 2);
     ctx.stroke();
     ctx.setLineDash([]);
 
     // Outer glow ring
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.7)';
-    ctx.lineWidth = 1.0;
+    ctx.strokeStyle = isActivelyDrawing ? 'rgba(251, 191, 36, 0.9)' : 'rgba(255, 255, 255, 0.7)';
+    ctx.lineWidth = 1.2;
     ctx.beginPath();
     ctx.arc(curPt.x, curPt.y, Math.max(4, curRadius) + 2.5, 0, Math.PI * 2);
     ctx.stroke();
@@ -580,24 +663,83 @@ export function renderPressureHeatmapLayer(
     ctx.fill();
 
     // Floating line-weight badge
-    const badgeLabel = `${Math.round(curThickness)}px · ${Math.round(curP * 100)}%`;
+    const pressureTier =
+      curP < 0.4 ? 'Light Hairline' : curP <= 0.85 ? 'Mid Stem' : 'Heavy Swell';
+    const badgeLabel = `${Math.round(curThickness * 10) / 10}px · ${Math.round(curP * 100)}% (${pressureTier})`;
     ctx.font = 'bold 9px monospace';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     const textW = ctx.measureText(badgeLabel).width;
-    const badgeX = curPt.x + Math.max(8, curRadius + 5);
-    const badgeY = curPt.y - Math.max(8, curRadius + 5);
+    const badgeX = Math.min(790 - textW - 10, curPt.x + Math.max(8, curRadius + 6));
+    const badgeY = Math.max(20, curPt.y - Math.max(8, curRadius + 6));
 
     ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
     ctx.strokeStyle = curColor;
-    ctx.lineWidth = 1;
+    ctx.lineWidth = 1.2;
     ctx.beginPath();
-    ctx.roundRect(badgeX - 3, badgeY - 7, textW + 8, 14, 4);
+    ctx.roundRect(badgeX - 3, badgeY - 7, textW + 8, 15, 4);
     ctx.fill();
     ctx.stroke();
 
     ctx.fillStyle = '#ffffff';
     ctx.fillText(badgeLabel, badgeX + 1, badgeY);
+  }
+
+  // 8. On-Canvas Pressure & Stroke Thickness Heatmap Color-Scale Legend Bar
+  if (showCanvasLegend) {
+    ctx.save();
+    const barW = 240;
+    const barH = 8;
+    const barX = (800 - barW) / 2;
+    const barY = 774;
+
+    // Dark translucent pill container
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(barX - 68, barY - 12, barW + 136, 26, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Left & Right labels
+    ctx.font = 'bold 9px "JetBrains Mono", monospace';
+    ctx.fillStyle = '#cbd5e1';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'right';
+    ctx.fillText(`Light (${Math.round(baseWidth * 0.25)}px)`, barX - 6, barY + 1);
+    ctx.textAlign = 'left';
+    ctx.fillText(`Heavy (${Math.round(baseWidth * 1.4)}px)`, barX + barW + 6, barY + 1);
+
+    // Gradient bar
+    const legendGrad = ctx.createLinearGradient(barX, barY, barX + barW, barY);
+    legendGrad.addColorStop(0, getPressureHeatmapColor(0.2, 1.0, palette));
+    legendGrad.addColorStop(0.35, getPressureHeatmapColor(0.55, 1.0, palette));
+    legendGrad.addColorStop(0.7, getPressureHeatmapColor(0.9, 1.0, palette));
+    legendGrad.addColorStop(1, getPressureHeatmapColor(1.35, 1.0, palette));
+
+    ctx.fillStyle = legendGrad;
+    ctx.beginPath();
+    ctx.roundRect(barX, barY - 3, barW, barH, 4);
+    ctx.fill();
+
+    // Live needle indicator when cursor or active stroke is present
+    const activeP =
+      options.liveCursorPt?.pressure ??
+      (maxPt && minPt ? (maxPt.pressure + minPt.pressure) / 2 : null);
+    if (activeP !== null && activeP !== undefined) {
+      const norm = Math.max(0, Math.min(1, (activeP - 0.2) / 1.15));
+      const needleX = barX + norm * barW;
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(needleX, barY + 1, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    ctx.restore();
   }
 
   ctx.restore();

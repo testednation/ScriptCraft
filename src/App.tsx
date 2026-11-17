@@ -554,6 +554,7 @@ export default function App() {
             onApplyScannedGlyphs={handleApplyScannedGlyphs}
             onApplySingleGlyph={(char, strokes) => handleUpdateGlyph(char, strokes)}
             currentChar={currentChar}
+            glyphs={glyphs}
           />
         )}
 
@@ -601,6 +602,11 @@ export default function App() {
         pressureSensitivity={penSettings.pressureSensitivity}
         nibAngle={penSettings.angle ?? 45}
         onOpenOfflineExport={() => setIsOfflineExportOpen(true)}
+        onSelectCharForStudio={(char) => {
+          setCurrentChar(char);
+          setActiveTab('studio');
+          setIsExportOpen(false);
+        }}
       />
 
       {/* Offline WebApp Export & Portable Studio Modal */}
